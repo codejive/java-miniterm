@@ -16,6 +16,9 @@ public class Example {
 }
 ```
 
+On Unix, `Terminal.create()` requires a controlling terminal. Terminal reads, writes, and `stty`
+use `/dev/tty`, so the application can redirect stdin and stdout independently.
+
 ### Get terminal size
 
 ```java

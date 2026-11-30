@@ -1,8 +1,7 @@
 package org.codejive.miniterm.unix;
 
 import java.io.ByteArrayOutputStream;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
@@ -10,48 +9,20 @@ import java.io.OutputStream;
 import java.lang.ProcessBuilder.Redirect;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.List;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.codejive.miniterm.Terminal;
 
-/**
- * Unix terminal implementation using {@code tty}/{@code stty} external commands.
- *
- * <p>Compatible with Java 8+. Also supports Cygwin environments on Windows.
- */
+/** Unix terminal implementation using {@code /dev/tty} and {@code stty}. */
 public final class LegacyUnixTerminal implements Terminal {
 
-    private static final boolean IS_CYGWIN =
-            System.getProperty("os.name", "").toLowerCase().contains("win")
-                    && System.getenv("PWD") != null
-                    && System.getenv("PWD").startsWith("/");
+    private static final Path TTY = Paths.get("/dev/tty");
 
-    private static final boolean IS_MACOS =
-            System.getProperty("os.name", "").toLowerCase().contains("mac");
-
-    /** The stty command name (stty or stty.exe on Cygwin). */
-    private static final String STTY = IS_CYGWIN ? "stty.exe" : "stty";
-
-    /**
-     * The device-file flag for stty ({@code -F} on Linux, {@code -f} on macOS, {@code null} on
-     * Cygwin/HP-UX/SunOS).
-     */
-    private static final String STTY_F_OPTION;
-
-    static {
-        if (IS_CYGWIN) {
-            STTY_F_OPTION = null;
-        } else if (IS_MACOS) {
-            STTY_F_OPTION = "-f";
-        } else {
-            STTY_F_OPTION = "-F";
-        }
-    }
-
-    private final String ttyName;
     private final InputStream input;
     private final OutputStream output;
     private final Charset charset;
@@ -64,80 +35,62 @@ public final class LegacyUnixTerminal implements Terminal {
     private volatile Consumer<Size> resizeHandler;
     private int peekedByte = -2;
 
-    /** Creates a new Unix terminal instance. */
+    /**
+     * Opens the process's controlling terminal.
+     *
+     * @throws IOException if the controlling terminal cannot be opened
+     */
     public LegacyUnixTerminal() throws IOException {
-        this.charset = detectCharset();
+        if (File.separatorChar == '\\') {
+            throw new IOException("Use the Windows terminal backend on Windows");
+        }
+        charset = detectCharset();
+        pumpThread = new Thread(this::pump, "LegacyUnixTerminalPump");
+        pumpThread.setDaemon(true);
 
-        if (IS_CYGWIN) {
-            this.ttyName = null;
-            this.input = System.in;
-            this.output = System.out;
-        } else {
-            // Run `tty` to discover the TTY device path
-            String tty;
+        try {
+            input = Files.newInputStream(TTY);
             try {
-                Process p =
-                        new ProcessBuilder(IS_MACOS ? "tty" : "tty")
-                                .redirectInput(Redirect.INHERIT)
-                                .start();
-                tty = capture(p).trim();
-                if (p.exitValue() != 0) {
-                    tty = null;
-                }
-            } catch (InterruptedException e) {
-                throw (IOException)
-                        new InterruptedIOException("tty command interrupted").initCause(e);
-            }
-            this.ttyName = tty;
-
-            // Open the TTY file; fall back to System.in/out if inaccessible
-            InputStream in;
-            OutputStream out;
-            if (ttyName != null && new java.io.File(ttyName).exists()) {
+                output = Files.newOutputStream(TTY, StandardOpenOption.WRITE);
+            } catch (IOException | RuntimeException | Error e) {
                 try {
-                    in = new FileInputStream(ttyName);
-                } catch (IOException e) {
-                    in = System.in;
+                    input.close();
+                } catch (IOException closeFailure) {
+                    e.addSuppressed(closeFailure);
                 }
-                try {
-                    out = new FileOutputStream(ttyName);
-                } catch (IOException e) {
-                    out = System.out;
-                }
-            } else {
-                in = System.in;
-                out = System.out;
+                throw e;
             }
-            this.input = in;
-            this.output = out;
+        } catch (IOException e) {
+            throw new IOException("Failed to open controlling terminal " + TTY, e);
         }
 
-        pumpThread =
-                new Thread(
-                        new Runnable() {
-                            public void run() {
-                                pump();
-                            }
-                        },
-                        "LegacyUnixTerminalPump");
-        pumpThread.setDaemon(true);
-        pumpThread.start();
+        try {
+            pumpThread.start();
+        } catch (RuntimeException | Error e) {
+            try {
+                close();
+            } catch (IOException closeFailure) {
+                e.addSuppressed(closeFailure);
+            }
+            throw e;
+        }
 
         registerSigwinch();
     }
 
     @Override
-    public void enableRawMode() throws IOException {
+    public synchronized void enableRawMode() throws IOException {
+        if (closing) throw new IOException("Unix terminal is closed");
         if (rawModeEnabled) return;
         savedSettings = stty("-g").trim();
-        sttySet("-icanon", "-echo", "min", "1", "time", "0");
+        stty("-icanon", "-echo", "min", "1", "time", "0");
         rawModeEnabled = true;
     }
 
     @Override
-    public void disableRawMode() throws IOException {
+    public synchronized void disableRawMode() throws IOException {
         if (!rawModeEnabled || savedSettings == null) return;
-        sttySet(savedSettings);
+        stty(savedSettings);
         rawModeEnabled = false;
     }
 
@@ -159,6 +112,7 @@ public final class LegacyUnixTerminal implements Terminal {
 
     @Override
     public int read(int timeoutMs) throws IOException {
+        if (closing) return -1;
         if (peekedByte != -2) {
             int b = peekedByte;
             peekedByte = -2;
@@ -182,6 +136,7 @@ public final class LegacyUnixTerminal implements Terminal {
 
     @Override
     public int peek(int timeoutMs) throws IOException {
+        if (closing) return -1;
         if (peekedByte != -2) return peekedByte;
         int b = read(timeoutMs);
         if (b >= 0) peekedByte = b;
@@ -220,21 +175,15 @@ public final class LegacyUnixTerminal implements Terminal {
     }
 
     @Override
-    public void close() throws IOException {
+    public synchronized void close() throws IOException {
+        if (closing) return;
         closing = true;
+        resizeHandler = null;
+        inputQueue.offer(-1);
         pumpThread.interrupt();
-        disableRawMode();
-        if (input != System.in) {
-            try {
-                input.close();
-            } catch (IOException ignore) {
-            }
-        }
-        if (output != System.out) {
-            try {
-                output.close();
-            } catch (IOException ignore) {
-            }
+        try (InputStream ttyInput = input;
+                OutputStream ttyOutput = output) {
+            disableRawMode();
         }
     }
 
@@ -278,77 +227,34 @@ public final class LegacyUnixTerminal implements Terminal {
 
     // --- stty helpers ---
 
-    /** Run stty with the supplied arguments and return its output. */
+    /** Run stty against the controlling terminal and return its output. */
     private String stty(String... args) throws IOException {
-        List<String> cmd = buildSttyCommand(args);
-        try {
-            Process p = new ProcessBuilder(cmd).redirectInput(Redirect.INHERIT).start();
-            String out = capture(p);
-            if (p.exitValue() != 0) {
-                throw new IOException("stty failed: " + out);
+        String[] command = new String[args.length + 1];
+        command[0] = "stty";
+        System.arraycopy(args, 0, command, 1, args.length);
+        Process process =
+                new ProcessBuilder(command)
+                        .redirectInput(Redirect.from(TTY.toFile()))
+                        .redirectErrorStream(true)
+                        .start();
+        try (InputStream stream = process.getInputStream()) {
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            byte[] buffer = new byte[256];
+            int length;
+            while ((length = stream.read(buffer)) != -1) {
+                captured.write(buffer, 0, length);
             }
-            return out;
-        } catch (InterruptedException e) {
-            throw (IOException) new InterruptedIOException("stty interrupted").initCause(e);
-        }
-    }
-
-    /** Run stty to set attributes; retries without the device flag if first attempt fails. */
-    private void sttySet(String... args) throws IOException {
-        List<String> cmd = buildSttyCommand(args);
-        try {
-            Process p = new ProcessBuilder(cmd).redirectInput(Redirect.INHERIT).start();
-            String out = capture(p);
-            if (p.exitValue() == 0) return;
-            // Retry without -F ttyName
-            if (STTY_F_OPTION != null) {
-                List<String> fallback = new ArrayList<String>();
-                fallback.add(STTY);
-                for (String a : args) fallback.add(a);
-                Process p2 = new ProcessBuilder(fallback).redirectInput(Redirect.INHERIT).start();
-                String out2 = capture(p2);
-                if (p2.exitValue() != 0) {
-                    throw new IOException("stty failed: " + out2);
-                }
-            } else {
-                throw new IOException("stty failed: " + out);
+            String result = captured.toString();
+            if (process.waitFor() != 0) {
+                throw new IOException("stty failed on " + TTY + ": " + result.trim());
             }
+            return result;
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw (IOException) new InterruptedIOException("stty interrupted").initCause(e);
-        }
-    }
-
-    private List<String> buildSttyCommand(String... args) {
-        List<String> cmd = new ArrayList<String>();
-        cmd.add(STTY);
-        if (STTY_F_OPTION != null && ttyName != null) {
-            cmd.add(STTY_F_OPTION);
-            cmd.add(ttyName);
-        }
-        for (String a : args) cmd.add(a);
-        return cmd;
-    }
-
-    private static String capture(Process p) throws IOException, InterruptedException {
-        ByteArrayOutputStream bout = new ByteArrayOutputStream();
-        InputStream in = p.getInputStream();
-        InputStream err = p.getErrorStream();
-        try {
-            int c;
-            while ((c = in.read()) != -1) bout.write(c);
-            while ((c = err.read()) != -1) bout.write(c);
-            p.waitFor();
         } finally {
-            try {
-                in.close();
-            } catch (IOException ignore) {
-            }
-            try {
-                err.close();
-            } catch (IOException ignore) {
-            }
+            process.destroy();
         }
-        return bout.toString();
     }
 
     // --- Charset detection ---
