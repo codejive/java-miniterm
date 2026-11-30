@@ -31,7 +31,6 @@ typedef struct { COORD dwSize; } WINDOW_BUFFER_SIZE_RECORD;
 typedef struct { unsigned short EventType; union { KEY_EVENT_RECORD KeyEvent; WINDOW_BUFFER_SIZE_RECORD WindowBufferSizeEvent; } Event; } INPUT_RECORD;
 typedef struct { short Left; short Top; short Right; short Bottom; } SMALL_RECT;
 typedef struct { COORD dwSize; COORD dwCursorPosition; unsigned short wAttributes; SMALL_RECT srWindow; COORD dwMaximumWindowSize; } CONSOLE_SCREEN_BUFFER_INFO;
-HANDLE GetStdHandle(DWORD n) { return INVALID_HANDLE_VALUE; }
 BOOL GetConsoleMode(HANDLE h, DWORD* m) { return FALSE; }
 BOOL SetConsoleMode(HANDLE h, DWORD m) { return FALSE; }
 unsigned int GetConsoleOutputCP(void) { return 65001; }
@@ -42,16 +41,32 @@ BOOL WriteConsoleW(HANDLE h, const void* b, DWORD n, DWORD* w, void* r) { return
 
 #include <jni.h>
 
-JNIEXPORT jlong JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_getStdHandle
-  (JNIEnv *env, jclass cls, jint nStdHandle)
+JNIEXPORT jlong JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_openConsole
+  (JNIEnv *env, jclass cls, jboolean input)
 {
 #ifdef _WIN32
-    HANDLE h = GetStdHandle((DWORD)nStdHandle);
-    if (h == INVALID_HANDLE_VALUE || h == NULL)
-        return -1L;
+    HANDLE h = CreateFileW(input ? L"CONIN$" : L"CONOUT$",
+                          GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          NULL, OPEN_EXISTING, 0, NULL);
     return (jlong)(intptr_t)h;
 #else
     return -1L;
+#endif
+}
+
+JNIEXPORT void JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_closeHandle
+  (JNIEnv *env, jclass cls, jlong handle)
+{
+#ifdef _WIN32
+    CloseHandle((HANDLE)(intptr_t)handle);
+#endif
+}
+
+JNIEXPORT void JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_cancelConsoleRead
+  (JNIEnv *env, jclass cls, jlong handle)
+{
+#ifdef _WIN32
+    CancelIoEx((HANDLE)(intptr_t)handle, NULL);
 #endif
 }
 
@@ -157,10 +172,37 @@ JNIEXPORT jboolean JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_w
 #ifdef _WIN32
     jchar *chars = (*env)->GetCharArrayElements(env, buffer, NULL);
     if (chars == NULL) return JNI_FALSE;
-    DWORD written;
-    BOOL ok = WriteConsoleW((HANDLE)(intptr_t)handle, chars, (DWORD)length, &written, NULL);
+    DWORD offset = 0;
+    while (offset < (DWORD)length) {
+        DWORD written;
+        if (!WriteConsoleW((HANDLE)(intptr_t)handle, chars + offset,
+                           (DWORD)length - offset, &written, NULL) || written == 0)
+            break;
+        offset += written;
+    }
     (*env)->ReleaseCharArrayElements(env, buffer, chars, JNI_ABORT);
-    return ok ? JNI_TRUE : JNI_FALSE;
+    return offset == (DWORD)length ? JNI_TRUE : JNI_FALSE;
+#else
+    return JNI_FALSE;
+#endif
+}
+
+JNIEXPORT jboolean JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_writeConsoleBytes
+  (JNIEnv *env, jclass cls, jlong handle, jbyteArray buffer, jint offset, jint length)
+{
+#ifdef _WIN32
+    jbyte *bytes = (*env)->GetByteArrayElements(env, buffer, NULL);
+    if (bytes == NULL) return JNI_FALSE;
+    DWORD total = 0;
+    while (total < (DWORD)length) {
+        DWORD written;
+        if (!WriteFile((HANDLE)(intptr_t)handle, bytes + offset + total,
+                       (DWORD)length - total, &written, NULL) || written == 0)
+            break;
+        total += written;
+    }
+    (*env)->ReleaseByteArrayElements(env, buffer, bytes, JNI_ABORT);
+    return total == (DWORD)length ? JNI_TRUE : JNI_FALSE;
 #else
     return JNI_FALSE;
 #endif

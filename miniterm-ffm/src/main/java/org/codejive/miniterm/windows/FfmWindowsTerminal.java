@@ -46,36 +46,32 @@ public final class FfmWindowsTerminal implements Terminal {
     public FfmWindowsTerminal() throws IOException {
         this.arena = Arena.ofShared();
 
-        inputHandle = Kernel32.getStdHandle(Kernel32.STD_INPUT_HANDLE);
-        outputHandle = Kernel32.getStdHandle(Kernel32.STD_OUTPUT_HANDLE);
-
-        if (inputHandle.address() == Kernel32.INVALID_HANDLE_VALUE
-                || outputHandle.address() == Kernel32.INVALID_HANDLE_VALUE) {
+        try {
+            inputHandle = Kernel32.openConsole("CONIN$", arena);
+            outputHandle = Kernel32.openConsole("CONOUT$", arena);
+            screenBufferInfo = arena.allocate(Kernel32.CONSOLE_SCREEN_BUFFER_INFO_LAYOUT);
+            inputRecord = arena.allocate(Kernel32.INPUT_RECORD_LAYOUT);
+            intBuffer = arena.allocate(ValueLayout.JAVA_INT);
+        } catch (IOException | RuntimeException | Error e) {
             arena.close();
-            throw new RuntimeException("Failed to get console handles");
+            throw e;
         }
-
-        screenBufferInfo = arena.allocate(Kernel32.CONSOLE_SCREEN_BUFFER_INFO_LAYOUT);
-        inputRecord = arena.allocate(Kernel32.INPUT_RECORD_LAYOUT);
-        intBuffer = arena.allocate(ValueLayout.JAVA_INT);
-
-        rawModeEnabled = false;
     }
 
     @Override
-    public void enableRawMode() throws IOException {
+    public synchronized void enableRawMode() throws IOException {
         if (rawModeEnabled) {
             return;
         }
 
         // Save original console modes
         if (Kernel32.getConsoleMode(inputHandle, intBuffer) == 0) {
-            throw new RuntimeException("Failed to get input console mode");
+            throw new IOException("Failed to get input console mode");
         }
         savedInputMode = intBuffer.get(ValueLayout.JAVA_INT, 0);
 
         if (Kernel32.getConsoleMode(outputHandle, intBuffer) == 0) {
-            throw new RuntimeException("Failed to get output console mode");
+            throw new IOException("Failed to get output console mode");
         }
         savedOutputMode = intBuffer.get(ValueLayout.JAVA_INT, 0);
 
@@ -89,9 +85,10 @@ public final class FfmWindowsTerminal implements Terminal {
                         | Kernel32.ENABLE_WINDOW_INPUT;
 
         if (Kernel32.setConsoleMode(inputHandle, newInputMode) == 0) {
-            throw new RuntimeException(
+            throw new IOException(
                     "Failed to set input console mode (error=" + Kernel32.getLastError() + ")");
         }
+        rawModeEnabled = true;
 
         // Set output mode: enable VT processing
         var newOutputMode =
@@ -100,26 +97,30 @@ public final class FfmWindowsTerminal implements Terminal {
                         | Kernel32.ENABLE_PROCESSED_OUTPUT;
 
         if (Kernel32.setConsoleMode(outputHandle, newOutputMode) == 0) {
-            Kernel32.setConsoleMode(inputHandle, savedInputMode);
-            throw new RuntimeException(
-                    "Failed to set output console mode (error=" + Kernel32.getLastError() + ")");
+            IOException failure =
+                    new IOException(
+                            "Failed to set output console mode (error="
+                                    + Kernel32.getLastError()
+                                    + ")");
+            if (Kernel32.setConsoleMode(inputHandle, savedInputMode) == 0) {
+                failure.addSuppressed(new IOException("Failed to restore input console mode"));
+            } else {
+                rawModeEnabled = false;
+            }
+            throw failure;
         }
-
-        rawModeEnabled = true;
     }
 
     @Override
-    public void disableRawMode() throws IOException {
+    public synchronized void disableRawMode() throws IOException {
         if (!rawModeEnabled) {
             return;
         }
 
-        if (Kernel32.setConsoleMode(inputHandle, savedInputMode) == 0) {
-            throw new RuntimeException("Failed to restore input console mode");
-        }
-
-        if (Kernel32.setConsoleMode(outputHandle, savedOutputMode) == 0) {
-            throw new RuntimeException("Failed to restore output console mode");
+        boolean inputRestored = Kernel32.setConsoleMode(inputHandle, savedInputMode) != 0;
+        boolean outputRestored = Kernel32.setConsoleMode(outputHandle, savedOutputMode) != 0;
+        if (!inputRestored || !outputRestored) {
+            throw new IOException("Failed to restore Windows console modes");
         }
 
         rawModeEnabled = false;
@@ -236,7 +237,7 @@ public final class FfmWindowsTerminal implements Terminal {
             if (Kernel32.writeConsole(
                             outputHandle, buffer, chars.length, written, MemorySegment.NULL)
                     == 0) {
-                throw new RuntimeException("Write failed (error=" + Kernel32.getLastError() + ")");
+                throw new IOException("Write failed (error=" + Kernel32.getLastError() + ")");
             }
         }
     }
@@ -257,24 +258,59 @@ public final class FfmWindowsTerminal implements Terminal {
     }
 
     @Override
-    public void close() throws IOException {
+    public synchronized void close() throws IOException {
+        if (!arena.scope().isAlive()) {
+            return;
+        }
         try {
-            if (rawModeEnabled) {
-                disableRawMode();
-            }
+            disableRawMode();
         } finally {
             arena.close();
+            rawModeEnabled = false;
         }
     }
 }
 
 final class Kernel32 { // --- Static FFI wrappers ---
 
-    public static MemorySegment getStdHandle(int stdHandle) {
+    static MemorySegment openConsole(String device, Arena owner) throws IOException {
+        try (Arena arguments = Arena.ofConfined()) {
+            var name = arguments.allocateFrom(device, StandardCharsets.UTF_16LE);
+            var callState = arguments.allocate(CALL_STATE_LAYOUT);
+            MemorySegment handle;
+            try {
+                handle =
+                        (MemorySegment)
+                                CREATE_FILE.invokeExact(
+                                        callState,
+                                        name,
+                                        GENERIC_READ | GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        MemorySegment.NULL,
+                                        OPEN_EXISTING,
+                                        0,
+                                        MemorySegment.NULL);
+            } catch (Throwable t) {
+                throw new RuntimeException("CreateFileW failed", t);
+            }
+            if (handle.address() == INVALID_HANDLE_VALUE) {
+                int error = callState.get(ValueLayout.JAVA_INT, LAST_ERROR_OFFSET);
+                throw new IOException(
+                        "Failed to open Windows console device "
+                                + device
+                                + " (error="
+                                + error
+                                + ")");
+            }
+            return handle.reinterpret(0, owner, Kernel32::closeHandle);
+        }
+    }
+
+    private static void closeHandle(MemorySegment handle) {
         try {
-            return (MemorySegment) GET_STD_HANDLE.invokeExact(stdHandle);
+            int ignored = (int) CLOSE_HANDLE.invokeExact(handle);
         } catch (Throwable t) {
-            throw new RuntimeException("GetStdHandle failed", t);
+            throw new RuntimeException("CloseHandle failed", t);
         }
     }
 
@@ -350,8 +386,11 @@ final class Kernel32 { // --- Static FFI wrappers ---
 
     // --- Constants ---
 
-    public static final int STD_INPUT_HANDLE = -10;
-    public static final int STD_OUTPUT_HANDLE = -11;
+    private static final int GENERIC_READ = 0x80000000;
+    private static final int GENERIC_WRITE = 0x40000000;
+    private static final int FILE_SHARE_READ = 0x00000001;
+    private static final int FILE_SHARE_WRITE = 0x00000002;
+    private static final int OPEN_EXISTING = 3;
     public static final int ENABLE_PROCESSED_INPUT = 0x0001;
     public static final int ENABLE_LINE_INPUT = 0x0002;
     public static final int ENABLE_ECHO_INPUT = 0x0004;
@@ -370,7 +409,12 @@ final class Kernel32 { // --- Static FFI wrappers ---
     private static final Linker LINKER = Linker.nativeLinker();
     private static final SymbolLookup KERNEL32;
 
-    private static final MethodHandle GET_STD_HANDLE;
+    private static final MemoryLayout CALL_STATE_LAYOUT = Linker.Option.captureStateLayout();
+    private static final long LAST_ERROR_OFFSET =
+            CALL_STATE_LAYOUT.byteOffset(MemoryLayout.PathElement.groupElement("GetLastError"));
+
+    private static final MethodHandle CREATE_FILE;
+    private static final MethodHandle CLOSE_HANDLE;
     private static final MethodHandle GET_CONSOLE_MODE;
     private static final MethodHandle SET_CONSOLE_MODE;
     private static final MethodHandle GET_CONSOLE_SCREEN_BUFFER_INFO;
@@ -384,10 +428,24 @@ final class Kernel32 { // --- Static FFI wrappers ---
         KERNEL32 = SymbolLookup.libraryLookup("kernel32", Arena.global());
 
         try {
-            GET_STD_HANDLE =
+            CREATE_FILE =
                     LINKER.downcallHandle(
-                            KERNEL32.find("GetStdHandle").orElseThrow(),
-                            FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+                            KERNEL32.find("CreateFileW").orElseThrow(),
+                            FunctionDescriptor.of(
+                                    ValueLayout.ADDRESS,
+                                    ValueLayout.ADDRESS,
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS,
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.JAVA_INT,
+                                    ValueLayout.ADDRESS),
+                            Linker.Option.captureCallState("GetLastError"));
+
+            CLOSE_HANDLE =
+                    LINKER.downcallHandle(
+                            KERNEL32.find("CloseHandle").orElseThrow(),
+                            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
 
             GET_CONSOLE_MODE =
                     LINKER.downcallHandle(

@@ -10,11 +10,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.codejive.miniterm.Terminal;
 
-/**
- * Windows terminal implementation using JNI via {@code aesh-console.dll}.
- *
- * <p>Compatible with Java 8+. Uses the same native DLL as the aesh-term-mini project.
- */
+/** Windows terminal implementation using JNI via {@code miniterm-console.dll}. */
 public final class LegacyWindowsTerminal implements Terminal {
 
     // Console mode flags for input handle
@@ -37,80 +33,106 @@ public final class LegacyWindowsTerminal implements Terminal {
     private static final int ALT_MASK = RIGHT_ALT_PRESSED | LEFT_ALT_PRESSED;
     private static final int CTRL_MASK = RIGHT_CTRL_PRESSED | LEFT_CTRL_PRESSED;
 
-    private static final long INPUT_HANDLE =
-            WinConsoleNative.getStdHandle(WinConsoleNative.STD_INPUT_HANDLE);
-    private static final long OUTPUT_HANDLE =
-            WinConsoleNative.getStdHandle(WinConsoleNative.STD_OUTPUT_HANDLE);
-
+    private final long inputHandle;
+    private final long outputHandle;
     private final Charset charset;
     private final LinkedBlockingQueue<Integer> inputQueue = new LinkedBlockingQueue<Integer>();
-    private final Thread pumpThread;
+    private final Object inputLock = new Object();
 
     private int savedInputMode = -1;
     private int savedOutputMode = -1;
     private boolean rawModeEnabled;
+    private boolean readingInput;
     private volatile boolean closing;
     private volatile Consumer<Size> resizeHandler;
     private int peekedChar = -2;
 
-    /** Creates a new Windows terminal instance. */
+    /**
+     * Creates a new Windows terminal instance.
+     *
+     * @throws IllegalStateException if the process cannot open its console
+     */
     public LegacyWindowsTerminal() {
-        this.charset = detectCharset();
-        pumpThread =
-                new Thread(
-                        new Runnable() {
-                            public void run() {
-                                pump();
-                            }
-                        },
-                        "LegacyWindowsTerminalPump");
-        pumpThread.setDaemon(true);
-        pumpThread.start();
+        inputHandle = WinConsoleNative.openConsole(true);
+        if (inputHandle == WinConsoleNative.INVALID_HANDLE) {
+            throw new IllegalStateException("Failed to open Windows console input (CONIN$)");
+        }
+        long output = WinConsoleNative.INVALID_HANDLE;
+        try {
+            output = WinConsoleNative.openConsole(false);
+            if (output == WinConsoleNative.INVALID_HANDLE) {
+                throw new IllegalStateException("Failed to open Windows console output (CONOUT$)");
+            }
+            outputHandle = output;
+            charset = detectCharset();
+            Thread pumpThread = new Thread(this::pump, "LegacyWindowsTerminalPump");
+            pumpThread.setDaemon(true);
+            pumpThread.start();
+        } catch (RuntimeException | Error e) {
+            if (output != WinConsoleNative.INVALID_HANDLE) {
+                WinConsoleNative.closeHandle(output);
+            }
+            WinConsoleNative.closeHandle(inputHandle);
+            throw e;
+        }
     }
 
     @Override
-    public void enableRawMode() throws IOException {
+    public synchronized void enableRawMode() throws IOException {
+        ensureOpen();
         if (rawModeEnabled) return;
 
-        savedInputMode = WinConsoleNative.getConsoleMode(INPUT_HANDLE);
-        savedOutputMode = WinConsoleNative.getConsoleMode(OUTPUT_HANDLE);
+        savedInputMode = WinConsoleNative.getConsoleMode(inputHandle);
+        savedOutputMode = WinConsoleNative.getConsoleMode(outputHandle);
+        if (savedInputMode == -1 || savedOutputMode == -1) {
+            throw new IOException("Failed to get Windows console modes");
+        }
 
         int newInputMode =
                 (savedInputMode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
                         | ENABLE_WINDOW_INPUT
                         | ENABLE_VIRTUAL_TERMINAL_INPUT;
-        if (!WinConsoleNative.setConsoleMode(INPUT_HANDLE, newInputMode)) {
+        if (!WinConsoleNative.setConsoleMode(inputHandle, newInputMode)) {
             throw new IOException("Failed to set raw input mode");
         }
+        rawModeEnabled = true;
 
         int newOutputMode =
                 savedOutputMode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-        WinConsoleNative.setConsoleMode(OUTPUT_HANDLE, newOutputMode);
-
-        rawModeEnabled = true;
+        if (!WinConsoleNative.setConsoleMode(outputHandle, newOutputMode)) {
+            IOException failure = new IOException("Failed to enable Windows console VT output");
+            if (!WinConsoleNative.setConsoleMode(inputHandle, savedInputMode)) {
+                failure.addSuppressed(
+                        new IOException("Failed to restore Windows console input mode"));
+            } else {
+                rawModeEnabled = false;
+            }
+            throw failure;
+        }
     }
 
     @Override
-    public void disableRawMode() throws IOException {
+    public synchronized void disableRawMode() throws IOException {
         if (!rawModeEnabled) return;
-        if (savedInputMode != -1) {
-            WinConsoleNative.setConsoleMode(INPUT_HANDLE, savedInputMode);
-        }
-        if (savedOutputMode != -1) {
-            WinConsoleNative.setConsoleMode(OUTPUT_HANDLE, savedOutputMode);
+        boolean inputRestored = WinConsoleNative.setConsoleMode(inputHandle, savedInputMode);
+        boolean outputRestored = WinConsoleNative.setConsoleMode(outputHandle, savedOutputMode);
+        if (!inputRestored || !outputRestored) {
+            throw new IOException("Failed to restore Windows console modes");
         }
         rawModeEnabled = false;
     }
 
     @Override
-    public Size size() throws IOException {
-        int[] size = WinConsoleNative.getConsoleSize(OUTPUT_HANDLE);
+    public synchronized Size size() throws IOException {
+        ensureOpen();
+        int[] size = WinConsoleNative.getConsoleSize(outputHandle);
         if (size == null) return new Size(80, 24);
         return new Size(size[0], size[1]);
     }
 
     @Override
     public int read(int timeoutMs) throws IOException {
+        if (closing) return -1;
         if (peekedChar != -2) {
             int c = peekedChar;
             peekedChar = -2;
@@ -146,15 +168,25 @@ public final class LegacyWindowsTerminal implements Terminal {
     }
 
     @Override
-    public void write(byte[] buffer, int offset, int length) throws IOException {
-        System.out.write(buffer, offset, length);
-        System.out.flush();
+    public synchronized void write(byte[] buffer, int offset, int length) throws IOException {
+        ensureOpen();
+        if (offset < 0 || length < 0 || offset > buffer.length - length) {
+            throw new IndexOutOfBoundsException();
+        }
+        if (length != 0
+                && !WinConsoleNative.writeConsoleBytes(outputHandle, buffer, offset, length)) {
+            throw new IOException("Failed to write to Windows console");
+        }
     }
 
     @Override
-    public void write(String s) throws IOException {
+    public synchronized void write(String s) throws IOException {
+        ensureOpen();
         char[] chars = s.toCharArray();
-        WinConsoleNative.writeConsole(OUTPUT_HANDLE, chars, chars.length);
+        if (chars.length != 0
+                && !WinConsoleNative.writeConsole(outputHandle, chars, chars.length)) {
+            throw new IOException("Failed to write to Windows console");
+        }
     }
 
     @Override
@@ -173,21 +205,52 @@ public final class LegacyWindowsTerminal implements Terminal {
     }
 
     @Override
-    public void close() throws IOException {
-        closing = true;
-        pumpThread.interrupt();
-        disableRawMode();
+    public synchronized void close() throws IOException {
+        if (closing) return;
+        boolean interrupted = false;
+        synchronized (inputLock) {
+            closing = true;
+            // A read can enter Win32 just after cancellation, so retry until it has returned.
+            while (readingInput) {
+                WinConsoleNative.cancelConsoleRead(inputHandle);
+                try {
+                    inputLock.wait(10);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        }
+        inputQueue.offer(-1);
+        try {
+            disableRawMode();
+        } finally {
+            rawModeEnabled = false;
+            WinConsoleNative.closeHandle(outputHandle);
+            WinConsoleNative.closeHandle(inputHandle);
+            if (interrupted) Thread.currentThread().interrupt();
+        }
+    }
+
+    private void ensureOpen() throws IOException {
+        if (closing) throw new IOException("Windows terminal is closed");
     }
 
     private void pump() {
         while (!closing) {
+            synchronized (inputLock) {
+                if (closing) return;
+                readingInput = true;
+            }
             int[] event;
             try {
-                event = WinConsoleNative.readConsoleInputEvent(INPUT_HANDLE);
-            } catch (Exception e) {
-                if (!closing) continue;
-                break;
+                event = WinConsoleNative.readConsoleInputEvent(inputHandle);
+            } finally {
+                synchronized (inputLock) {
+                    readingInput = false;
+                    inputLock.notifyAll();
+                }
             }
+            if (closing) return;
             if (event == null) continue;
 
             if (event[0] == WinConsoleNative.WINDOW_BUFFER_SIZE_EVENT) {
@@ -313,11 +376,13 @@ public final class LegacyWindowsTerminal implements Terminal {
  */
 final class WinConsoleNative {
 
-    static final int STD_INPUT_HANDLE = -10;
-    static final int STD_OUTPUT_HANDLE = -11;
     static final long INVALID_HANDLE = -1L;
 
-    static native long getStdHandle(int nStdHandle);
+    static native long openConsole(boolean input);
+
+    static native void closeHandle(long handle);
+
+    static native void cancelConsoleRead(long handle);
 
     static native int getConsoleMode(long handle);
 
@@ -344,6 +409,8 @@ final class WinConsoleNative {
     static native int[] readConsoleInputEvent(long handle);
 
     static native boolean writeConsole(long handle, char[] buffer, int length);
+
+    static native boolean writeConsoleBytes(long handle, byte[] buffer, int offset, int length);
 
     static {
         loadLibrary();
