@@ -1,6 +1,6 @@
 ///usr/bin/env jbang "$0" "$@" ; exit $?
-//DEPS org.codejive.miniterm:miniterm${miniterm.ffm:}:${miniterm.version:0.2.0}
-//DEPS org.codejive.miniterm:image:${miniterm.version:0.2.0}
+//DEPS org.codejive.miniterm:miniterm${miniterm.ffm:}:${miniterm.version:0.2.1}
+//DEPS org.codejive.miniterm:image:${miniterm.version:0.2.1}
 
 package examples;
 
