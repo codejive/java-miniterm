@@ -16,11 +16,13 @@ import time
 import traceback
 
 
-def run_child(command, directory):
+def run_child(command, directory, master, slave):
     try:
         os.chdir(directory)
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 97, 0, 0))
-        Path("original-modes").write_text(repr(termios.tcgetattr(0)), encoding="ascii")
+        os.close(master)
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        os.close(slave)
         with open("input", "rb") as stdin, open("output", "wb") as stdout, open("error", "wb") as stderr:
             os.dup2(stdin.fileno(), 0)
             os.dup2(stdout.fileno(), 1)
@@ -33,9 +35,14 @@ def run_child(command, directory):
 
 def check_attached(command, directory):
     (directory / "input").write_text("redirected input\n", encoding="utf-8")
-    pid, master = pty.fork()
+    # Keep the slave open like the shell that launches a redirected command.
+    # Darwin releases the controlling terminal when the last slave descriptor closes.
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 97, 0, 0))
+    original_modes = termios.tcgetattr(slave)
+    pid = os.fork()
     if pid == 0:
-        run_child(command, directory)
+        run_child(command, directory, master, slave)
 
     transcript = bytearray()
     sent_q = sent_x = checked = False
@@ -52,15 +59,14 @@ def check_attached(command, directory):
                         raise
 
             if not sent_q and b"READY\n" in transcript:
-                assert termios.tcgetattr(master)[3] & (termios.ICANON | termios.ECHO) == 0
+                assert termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO) == 0
                 os.write(master, b"q")
                 sent_q = True
             if not sent_x and b"WAITING\n" in transcript:
                 os.write(master, b"x")
                 sent_x = True
             if not checked and (directory / "closed").exists():
-                original = (directory / "original-modes").read_text(encoding="ascii")
-                assert repr(termios.tcgetattr(master)) == original, "TTY modes were not restored"
+                assert termios.tcgetattr(slave) == original_modes, "TTY modes were not restored"
                 (directory / "checked").touch()
                 checked = True
 
@@ -84,6 +90,7 @@ def check_attached(command, directory):
         if status is None:
             os.kill(pid, signal.SIGKILL)
             os.waitpid(pid, 0)
+        os.close(slave)
         os.close(master)
 
 
