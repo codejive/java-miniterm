@@ -1,0 +1,103 @@
+"""Run the FFM backend in a controlling PTY with all standard streams redirected."""
+
+import errno
+import fcntl
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import traceback
+
+
+def run_child(command, directory):
+    try:
+        os.chdir(directory)
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 97, 0, 0))
+        Path("original-modes").write_text(repr(termios.tcgetattr(0)), encoding="ascii")
+        with open("input", "rb") as stdin, open("output", "wb") as stdout, open("error", "wb") as stderr:
+            os.dup2(stdin.fileno(), 0)
+            os.dup2(stdout.fileno(), 1)
+            os.dup2(stderr.fileno(), 2)
+            os.execv(command[0], command)
+    except Exception:
+        (directory / "launch-error").write_text(traceback.format_exc(), encoding="utf-8")
+        os._exit(1)
+
+
+def check_attached(command, directory):
+    (directory / "input").write_text("redirected input\n", encoding="utf-8")
+    pid, master = pty.fork()
+    if pid == 0:
+        run_child(command, directory)
+
+    transcript = bytearray()
+    sent_q = sent_x = checked = False
+    status = None
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if ready:
+                try:
+                    transcript.extend(os.read(master, 4096))
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+
+            if not sent_q and b"READY\n" in transcript:
+                assert termios.tcgetattr(master)[3] & (termios.ICANON | termios.ECHO) == 0
+                os.write(master, b"q")
+                sent_q = True
+            if not sent_x and b"WAITING\n" in transcript:
+                os.write(master, b"x")
+                sent_x = True
+            if not checked and (directory / "closed").exists():
+                original = (directory / "original-modes").read_text(encoding="ascii")
+                assert repr(termios.tcgetattr(master)) == original, "TTY modes were not restored"
+                (directory / "checked").touch()
+                checked = True
+
+            done, result = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = result
+                break
+
+        assert status == 0, f"Child JVM failed or timed out (wait status {status})"
+        assert sent_q and sent_x and checked
+        assert transcript == b"TTY string\nTTY bytes\nREADY\nWAITING\n", repr(transcript)
+        assert (directory / "output").read_bytes() == b"redirected output\n"
+    except Exception:
+        print(f"PTY transcript: {bytes(transcript)!r}", file=sys.stderr)
+        for name in ("output", "error", "launch-error"):
+            path = directory / name
+            if path.exists():
+                print(f"{name}: {path.read_text(errors='replace')}", file=sys.stderr)
+        raise
+    finally:
+        if status is None:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(master)
+
+
+def main():
+    java, target = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    classpath = os.pathsep.join(str(target / name) for name in ("test-classes", "classes"))
+    command = [str(java), "--enable-native-access=ALL-UNNAMED", "-cp", classpath,
+               "org.codejive.miniterm.TerminalRedirectionProbe"]
+    with tempfile.TemporaryDirectory(prefix="miniterm-pty-") as directory:
+        check_attached(command, Path(directory))
+        subprocess.run(command + ["detached"], cwd=directory, stdin=subprocess.DEVNULL,
+                       start_new_session=True, timeout=10, check=True)
+    print("FFM PTY redirection, read deadlines, mode restoration and detached launch passed")
+
+
+if __name__ == "__main__":
+    main()

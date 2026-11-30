@@ -19,6 +19,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.charset.UnsupportedCharsetException;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.codejive.miniterm.Terminal;
@@ -68,6 +69,8 @@ public final class FfmUnixTerminal implements Terminal {
     private final MemorySegment currentTermios;
     private final MemorySegment winsize;
     private final MemorySegment pollfd;
+    private final MemorySegment selectReadSet;
+    private final MemorySegment selectTimeout;
     private final MemorySegment readBuffer;
     private final MemorySegment writeBuffer;
     private final int ttyFd;
@@ -87,40 +90,42 @@ public final class FfmUnixTerminal implements Terminal {
      * @throws IOException if the terminal cannot be initialized
      */
     public FfmUnixTerminal() throws IOException {
-        // On macOS, use stdin directly for input (poll doesn't work well with /dev/tty)
-        // On Linux, open /dev/tty to bypass any stdin/stdout redirection
-        int fd;
-        if (PlatformConstants.isMacOS()) {
-            fd = LibC.STDIN_FILENO;
-        } else {
+        this.charset = detectCharset();
+        this.arena = Arena.ofShared();
+        int fd = -1;
+        try {
             fd = LibC.open(DEV_TTY, LibC.O_RDWR);
             if (fd < 0) {
-                throw new RuntimeException(
-                        "Failed to open " + DEV_TTY + " (errno=" + LibC.getLastErrno() + ")");
+                throw new IOException(
+                        "Failed to open controlling terminal "
+                                + DEV_TTY
+                                + " (errno="
+                                + LibC.getLastErrno()
+                                + ")");
             }
-        }
-        this.ttyFd = fd;
-        this.charset = detectCharset();
+            this.ttyFd = fd;
+            this.savedTermios = LibC.allocateTermios(arena);
+            this.currentTermios = LibC.allocateTermios(arena);
+            this.winsize = LibC.allocateWinsize(arena);
+            this.pollfd = PlatformConstants.isMacOS() ? null : LibC.allocatePollfd(arena);
+            this.selectReadSet =
+                    PlatformConstants.isMacOS() ? LibC.allocateSelectReadSet(arena, fd) : null;
+            this.selectTimeout =
+                    PlatformConstants.isMacOS() ? arena.allocate(LibC.TIMEVAL_LAYOUT) : null;
+            this.readBuffer = arena.allocate(1);
+            this.writeBuffer = arena.allocate(WRITE_BUFFER_SIZE);
 
-        this.arena = Arena.ofShared();
-        this.savedTermios = LibC.allocateTermios(arena);
-        this.currentTermios = LibC.allocateTermios(arena);
-        this.winsize = LibC.allocateWinsize(arena);
-        this.pollfd = LibC.allocatePollfd(arena);
-        this.readBuffer = arena.allocate(1);
-        this.writeBuffer = arena.allocate(WRITE_BUFFER_SIZE);
-        this.rawModeEnabled = false;
-
-        // Save original terminal attributes
-        int tcgetattrResult = LibC.tcgetattr(ttyFd, savedTermios);
-        if (tcgetattrResult != 0) {
-            LibC.close(ttyFd);
+            if (LibC.tcgetattr(ttyFd, savedTermios) != 0) {
+                throw new IOException("Failed to get terminal attributes from " + DEV_TTY);
+            }
+            MemorySegment.copy(savedTermios, 0, currentTermios, 0, LibC.TERMIOS_LAYOUT.byteSize());
+        } catch (IOException | RuntimeException | Error e) {
+            if (fd >= 0) {
+                LibC.close(fd);
+            }
             arena.close();
-            throw new RuntimeException("Failed to get terminal attributes");
+            throw e;
         }
-
-        // Copy to current
-        MemorySegment.copy(savedTermios, 0, currentTermios, 0, LibC.TERMIOS_LAYOUT.byteSize());
     }
 
     /**
@@ -478,7 +483,10 @@ public final class FfmUnixTerminal implements Terminal {
     }
 
     @Override
-    public void close() throws IOException {
+    public synchronized void close() throws IOException {
+        if (!arena.scope().isAlive()) {
+            return;
+        }
         try {
             if (rawModeEnabled) {
                 disableRawMode();
@@ -497,15 +505,16 @@ public final class FfmUnixTerminal implements Terminal {
                 signalArena = null;
             }
 
-            // Don't close stdin on macOS
-            if (!PlatformConstants.isMacOS()) {
-                LibC.close(ttyFd);
-            }
             arena.close();
+            LibC.close(ttyFd);
         }
     }
 
     private int readInternal(int timeoutMs) throws IOException {
+        if (PlatformConstants.isMacOS()) {
+            return readWithSelect(timeoutMs);
+        }
+
         // Set up poll
         POLLFD_FD.set(pollfd, 0L, ttyFd);
         POLLFD_EVENTS.set(pollfd, 0L, LibC.POLLIN);
@@ -547,6 +556,39 @@ public final class FfmUnixTerminal implements Terminal {
         return -2; // No data available
     }
 
+    private int readWithSelect(int timeoutMs) throws IOException {
+        // Darwin's select supports /dev/tty, whose readiness is not supported by poll.
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        int remainingMs = timeoutMs;
+        while (true) {
+            int ready = LibC.selectRead(ttyFd, selectReadSet, selectTimeout, remainingMs);
+            if (ready == 0) {
+                return -2;
+            }
+            if (ready > 0) {
+                long bytesRead = LibC.read(ttyFd, readBuffer, 1);
+                if (bytesRead > 0) {
+                    return Byte.toUnsignedInt(readBuffer.get(ValueLayout.JAVA_BYTE, 0));
+                }
+                if (bytesRead == 0 || LibC.getLastErrno() != LibC.EINTR) {
+                    return -1;
+                }
+            } else if (LibC.getLastErrno() != LibC.EINTR) {
+                throw new IOException("select() failed (errno=" + LibC.getLastErrno() + ")");
+            }
+
+            checkResizePending();
+            if (timeoutMs >= 0) {
+                long remainingNanos = deadline - System.nanoTime();
+                if (remainingNanos <= 0) {
+                    return -2;
+                }
+                // Round up so the retry cannot expire early when less than a millisecond remains.
+                remainingMs = (int) TimeUnit.NANOSECONDS.toMillis(remainingNanos + 999_999);
+            }
+        }
+    }
+
     private void clearControlChar(MemorySegment termios, int index) {
         termios.set(ValueLayout.JAVA_BYTE, TERMIOS_CC_OFFSET + index, (byte) 0);
     }
@@ -575,9 +617,6 @@ public final class FfmUnixTerminal implements Terminal {
  * manipulation, terminal size queries, and non-blocking I/O.
  */
 final class LibC {
-
-    /** Standard input file descriptor. */
-    static final int STDIN_FILENO = 0;
 
     /** Open flag for read/write access. */
     static final int O_RDWR = 2;
@@ -676,8 +715,10 @@ final class LibC {
     private static final MethodHandle IOCTL;
     private static final MethodHandle READ;
     private static final MethodHandle WRITE;
-    private static final MethodHandle POLL_MACOS; // nfds_t is unsigned int on macOS
     private static final MethodHandle POLL_LINUX; // nfds_t is unsigned long on Linux
+    private static final MethodHandle SELECT_MACOS;
+    private static final boolean UNLIMITED_SELECT;
+    private static final int DARWIN_FD_SETSIZE = 1024;
     private static final MethodHandle OPEN;
     private static final MethodHandle CLOSE;
     private static final MethodHandle SIGACTION;
@@ -729,7 +770,8 @@ final class LibC {
                                     ValueLayout.JAVA_LONG,
                                     ValueLayout.JAVA_INT,
                                     ValueLayout.ADDRESS,
-                                    ValueLayout.JAVA_LONG));
+                                    ValueLayout.JAVA_LONG),
+                            CAPTURE_ERRNO);
 
             WRITE =
                     LINKER.downcallHandle(
@@ -741,26 +783,35 @@ final class LibC {
                                     ValueLayout.JAVA_LONG),
                             CAPTURE_ERRNO);
 
-            // nfds_t is unsigned int (4 bytes) on macOS, unsigned long (8 bytes) on Linux
-            // We need separate handles because invokeExact requires exact type matching
-            POLL_MACOS =
-                    LINKER.downcallHandle(
-                            LIBC.find("poll").orElseThrow(),
-                            FunctionDescriptor.of(
-                                    ValueLayout.JAVA_INT,
-                                    ValueLayout.ADDRESS,
-                                    ValueLayout.JAVA_INT,
-                                    ValueLayout.JAVA_INT),
-                            CAPTURE_ERRNO);
-            POLL_LINUX =
-                    LINKER.downcallHandle(
-                            LIBC.find("poll").orElseThrow(),
-                            FunctionDescriptor.of(
-                                    ValueLayout.JAVA_INT,
-                                    ValueLayout.ADDRESS,
-                                    ValueLayout.JAVA_LONG,
-                                    ValueLayout.JAVA_INT),
-                            CAPTURE_ERRNO);
+            if (PlatformConstants.isMacOS()) {
+                // This is the symbol selected by the SDK's _DARWIN_UNLIMITED_SELECT declaration.
+                var extendedSelect = LIBC.find("select$DARWIN_EXTSN");
+                UNLIMITED_SELECT = extendedSelect.isPresent();
+                SELECT_MACOS =
+                        LINKER.downcallHandle(
+                                extendedSelect.orElseGet(() -> LIBC.find("select").orElseThrow()),
+                                FunctionDescriptor.of(
+                                        C_INT,
+                                        C_INT,
+                                        ValueLayout.ADDRESS,
+                                        ValueLayout.ADDRESS,
+                                        ValueLayout.ADDRESS,
+                                        ValueLayout.ADDRESS),
+                                CAPTURE_ERRNO);
+                POLL_LINUX = null;
+            } else {
+                POLL_LINUX =
+                        LINKER.downcallHandle(
+                                LIBC.find("poll").orElseThrow(),
+                                FunctionDescriptor.of(
+                                        ValueLayout.JAVA_INT,
+                                        ValueLayout.ADDRESS,
+                                        ValueLayout.JAVA_LONG,
+                                        ValueLayout.JAVA_INT),
+                                CAPTURE_ERRNO);
+                SELECT_MACOS = null;
+                UNLIMITED_SELECT = false;
+            }
 
             OPEN =
                     LINKER.downcallHandle(
@@ -807,26 +858,19 @@ final class LibC {
 
     static int ioctl(int fd, long request, MemorySegment arg) {
         try {
-            MemorySegment callState = CALL_STATE_SEGMENT.get();
-            int result = (int) IOCTL.invokeExact(callState, fd, request, arg);
-            if (result < 0) {
-                lastErrno = (int) ERRNO_HANDLE.get(callState, 0L);
-            }
-            return result;
+            return (int) IOCTL.invokeExact(CALL_STATE_SEGMENT.get(), fd, request, arg);
         } catch (Throwable t) {
             throw new RuntimeException("ioctl failed", t);
         }
     }
 
-    private static volatile int lastErrno = 0;
-
     static int getLastErrno() {
-        return lastErrno;
+        return (int) ERRNO_HANDLE.get(CALL_STATE_SEGMENT.get(), 0L);
     }
 
     static long read(int fd, MemorySegment buf, long count) {
         try {
-            return (long) READ.invokeExact(fd, buf, count);
+            return (long) READ.invokeExact(CALL_STATE_SEGMENT.get(), fd, buf, count);
         } catch (Throwable t) {
             throw new RuntimeException("read failed", t);
         }
@@ -834,12 +878,7 @@ final class LibC {
 
     static long write(int fd, MemorySegment buf, long count) {
         try {
-            MemorySegment callState = CALL_STATE_SEGMENT.get();
-            long result = (long) WRITE.invokeExact(callState, fd, buf, count);
-            if (result < 0) {
-                lastErrno = (int) ERRNO_HANDLE.get(callState, 0L);
-            }
-            return result;
+            return (long) WRITE.invokeExact(CALL_STATE_SEGMENT.get(), fd, buf, count);
         } catch (Throwable t) {
             throw new RuntimeException("write failed", t);
         }
@@ -847,31 +886,41 @@ final class LibC {
 
     static int poll(MemorySegment fds, int nfds, int timeout) {
         try {
-            MemorySegment callState = CALL_STATE_SEGMENT.get();
-            int result;
-            if (PlatformConstants.isMacOS()) {
-                result = (int) POLL_MACOS.invokeExact(callState, fds, nfds, timeout);
-            } else {
-                result = (int) POLL_LINUX.invokeExact(callState, fds, (long) nfds, timeout);
-            }
-            if (result < 0) {
-                lastErrno = (int) ERRNO_HANDLE.get(callState, 0L);
-            }
-            return result;
+            return (int)
+                    POLL_LINUX.invokeExact(CALL_STATE_SEGMENT.get(), fds, (long) nfds, timeout);
         } catch (Throwable t) {
             throw new RuntimeException("poll failed", t);
+        }
+    }
+
+    static int selectRead(int fd, MemorySegment readSet, MemorySegment timeout, int timeoutMs) {
+        // select modifies the descriptor set, so rebuild it for each call.
+        readSet.fill((byte) 0);
+        readSet.setAtIndex(C_INT, fd / Integer.SIZE, 1 << (fd % Integer.SIZE));
+        MemorySegment timeoutPtr = MemorySegment.NULL;
+        if (timeoutMs >= 0) {
+            timeout.set(C_LONG, 0, timeoutMs / 1000L);
+            timeout.set(C_INT, C_LONG.byteSize(), (timeoutMs % 1000) * 1000);
+            timeoutPtr = timeout;
+        }
+        try {
+            return (int)
+                    SELECT_MACOS.invokeExact(
+                            CALL_STATE_SEGMENT.get(),
+                            fd + 1,
+                            readSet,
+                            MemorySegment.NULL,
+                            MemorySegment.NULL,
+                            timeoutPtr);
+        } catch (Throwable t) {
+            throw new RuntimeException("select failed", t);
         }
     }
 
     static int open(String pathname, int flags) {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment pathSegment = arena.allocateFrom(pathname);
-            MemorySegment callState = arena.allocate(CALL_STATE_LAYOUT);
-            int result = (int) OPEN.invokeExact(callState, pathSegment, flags);
-            if (result < 0) {
-                lastErrno = (int) ERRNO_HANDLE.get(callState, 0L);
-            }
-            return result;
+            return (int) OPEN.invokeExact(CALL_STATE_SEGMENT.get(), pathSegment, flags);
         } catch (Throwable t) {
             throw new RuntimeException("open failed", t);
         }
@@ -958,6 +1007,10 @@ final class LibC {
                     ValueLayout.JAVA_SHORT.withName("events"),
                     ValueLayout.JAVA_SHORT.withName("revents"));
 
+    // Darwin timeval uses a long time_t and a 32-bit suseconds_t on both supported architectures.
+    static final MemoryLayout TIMEVAL_LAYOUT =
+            MemoryLayout.structLayout(C_LONG, C_INT, MemoryLayout.paddingLayout(4));
+
     private static final MemoryLayout SIGACTION_U_LAYOUT_MACOS =
             MemoryLayout.unionLayout(
                     C_POINTER.withName("__sa_handler"), C_POINTER.withName("__sa_sigaction"));
@@ -1009,6 +1062,14 @@ final class LibC {
 
     static MemorySegment allocatePollfd(Arena arena) {
         return arena.allocate(POLLFD_LAYOUT);
+    }
+
+    static MemorySegment allocateSelectReadSet(Arena arena, int fd) throws IOException {
+        if (fd >= DARWIN_FD_SETSIZE && !UNLIMITED_SELECT) {
+            throw new IOException("Terminal file descriptor exceeds macOS select capacity: " + fd);
+        }
+        long words = Math.max(DARWIN_FD_SETSIZE / Integer.SIZE, fd / Integer.SIZE + 1);
+        return arena.allocate(MemoryLayout.sequenceLayout(words, C_INT));
     }
 }
 

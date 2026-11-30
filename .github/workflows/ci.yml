@@ -3,7 +3,7 @@ name: Java CI
 on:
   workflow_dispatch:
   push:
-    branches: [ "main" ]
+    branches: [ "main", "codex/macos-ffm-tty" ]
   pull_request:
     branches: [ "main" ]
 
@@ -40,3 +40,7 @@ jobs:
           else
             $MVN
           fi
+
+      - name: Test FFM terminal redirection in a PTY
+        if: runner.os != 'Windows'
+        run: python3 miniterm-ffm/src/test/python/tty_redirection.py "$JAVA_HOME/bin/java" miniterm-ffm/target
