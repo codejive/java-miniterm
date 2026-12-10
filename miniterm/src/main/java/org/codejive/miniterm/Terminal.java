@@ -24,16 +24,9 @@ public interface Terminal extends Appendable, AutoCloseable {
      * RESIZED}) is reported. Call {@link #size()} to get the new size. While input keeps arriving
      * without a pause, the notification waits until it stops.
      *
-     * <p>Resizes are reported in and out of raw mode. Limits:
-     *
-     * <ul>
-     *   <li>On Unix, resizes are detected with a {@code SIGWINCH} handler installed once per JVM.
-     *       If another library replaces that handler, resizes are no longer reported and the cached
-     *       size of the legacy backend is no longer updated.
-     *   <li>On Windows, the classic console host (conhost) with a scrollback buffer taller than the
-     *       window does not report a change of only the window height. {@link #size()} still
-     *       returns the correct size. Windows Terminal is not affected.
-     * </ul>
+     * <p>Resizes are reported in and out of raw mode. On Unix, they are detected with a {@code
+     * SIGWINCH} handler installed once per JVM. If another library replaces that handler, resizes
+     * are no longer reported and the cached size of the legacy backend is no longer updated.
      *
      * <p>{@code AnsiReader} and {@code CodepointReader} of the {@code ansiparser} module pass this
      * value up unchanged. {@code AnsiReader.read()}, the version that returns a {@code String},
