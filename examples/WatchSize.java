@@ -11,11 +11,12 @@ public class WatchSize {
         try (Terminal terminal = Terminal.create()) {
             System.out.println("Terminal size: " + terminal.size());
             terminal.enableRawMode();
-            terminal.onResize(size -> System.out.println("New terminal size: " + size));
             System.out.println("Try resizing your terminal... (press Ctrl+C to exit)");
             while (true) {
-                int key = terminal.read(1000);
-                if (key == -1 || key == 3) { // Ctrl+C
+                int key = terminal.read(-1);
+                if (key == Terminal.RESIZED) {
+                    System.out.println("New terminal size: " + terminal.size());
+                } else if (key == -1 || key == 3) { // Ctrl+C
                     break; // End of stream
                 }
             }

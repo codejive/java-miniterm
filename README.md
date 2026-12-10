@@ -63,7 +63,9 @@ terminal.enableRawMode();
 AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(-1));
 String seq;
 while ((seq = reader.read()) != null) {
-    if (seq.startsWith("\u001b")) {
+    if (seq.isEmpty()) {
+        continue; // Timeout or Resize
+    } else if (seq.startsWith("\u001b")) {
         if (seq.equals("\u001b[A")) {
             System.out.println("Up arrow");
         } else { /* etc... */ }

@@ -126,7 +126,6 @@ public class FunShootingGallery {
             rows = sz.height;
 
             terminal.enableRawMode();
-            terminal.onResize(s -> { cols = s.width; rows = s.height; });
 
             // Button-click mouse tracking with SGR extended coordinates
             MouseTracking.enable(terminal, MouseTracking.Protocol.BUTTON_MOTION);
@@ -144,15 +143,20 @@ public class FunShootingGallery {
                     terminal.write(CSI + "2J");
                     drawScore();
 
-                    // terminal.read(50) returns -2 on timeout and -1 on EOF.
-                    // AnsiReader maps -2 (timeout) → "" and -1 (EOF) → null.
+                    // terminal.read(50) returns -2 on timeout, -3 after a resize and -1 on EOF.
+                    // AnsiReader maps -2 and -3 → "" and -1 (EOF) → null.
                     AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(50));
                     String token;
                     while ((token = reader.read()) != null) {
                         long now = System.currentTimeMillis();
 
                         // ── Handle input ─────────────────────────────────────────
-                        if (!token.isEmpty()) {
+                        if (token.isEmpty()) {
+                            // Timeout or resize: size() is cheap, so just check it
+                            var s = terminal.size();
+                            cols = s.width;
+                            rows = s.height;
+                        } else {
                             if (!token.startsWith(ESC) && token.charAt(0) == 3) break; // Ctrl+C
                             if (MouseTracking.isMouseEvent(token)) {
                                 MouseEvent ev = MouseTracking.parse(token);

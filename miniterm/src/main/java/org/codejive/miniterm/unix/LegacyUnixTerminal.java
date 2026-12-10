@@ -13,15 +13,23 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
 import org.codejive.miniterm.Terminal;
 
 /** Unix terminal implementation using {@code /dev/tty} and {@code stty}. */
 public final class LegacyUnixTerminal implements Terminal {
 
     private static final Path TTY = Paths.get("/dev/tty");
+    private static final Size UNKNOWN = new Size(0, 0);
+
+    // SIGWINCH is handled once per JVM. The handler counts resizes and wakes every open terminal.
+    private static final List<LegacyUnixTerminal> OPEN = new ArrayList<LegacyUnixTerminal>();
+    private static volatile int winchCount;
+    private static boolean winchRegistered;
+    private static volatile boolean winchInstalled;
 
     private final InputStream input;
     private final OutputStream output;
@@ -32,8 +40,14 @@ public final class LegacyUnixTerminal implements Terminal {
     private String savedSettings;
     private boolean rawModeEnabled;
     private volatile boolean closing;
-    private volatile Consumer<Size> resizeHandler;
-    private int peekedByte = -2;
+    private int peeked = -2;
+
+    // Size cache, valid while winchCount equals sizeAt. Guarded by sizeLock.
+    private final Object sizeLock = new Object();
+    private Size lastSize;
+    private int sizeAt;
+    private Size reportedSize;
+    private int seenWinch = winchCount;
 
     /**
      * Opens the process's controlling terminal.
@@ -75,7 +89,7 @@ public final class LegacyUnixTerminal implements Terminal {
             throw e;
         }
 
-        registerSigwinch();
+        registerSigwinch(this);
     }
 
     @Override
@@ -98,52 +112,91 @@ public final class LegacyUnixTerminal implements Terminal {
     }
 
     @Override
-    public Size size() throws IOException {
-        String result = stty("size").trim();
-        // Output is "rows cols"
-        String[] parts = result.split("\\s+");
-        if (parts.length >= 2) {
+    public Size size() {
+        synchronized (sizeLock) {
+            Size s = currentSize();
+            if (reportedSize == null) reportedSize = s;
+            return s;
+        }
+    }
+
+    /** Returns the cached size, running {@code stty size} if the cache is not valid. */
+    private Size currentSize() {
+        int gen = winchCount; // read before running stty, so a resize meanwhile invalidates
+        if (!closing && (lastSize == null || sizeAt != gen || !winchInstalled)) {
             try {
+                // Output is "rows cols"
+                String[] parts = stty("size").trim().split("\\s+");
                 int rows = Integer.parseInt(parts[0]);
                 int cols = Integer.parseInt(parts[1]);
-                return new Size(cols, rows);
-            } catch (NumberFormatException ignore) {
+                if (rows > 0 && cols > 0) {
+                    lastSize = new Size(cols, rows);
+                    sizeAt = gen;
+                }
+            } catch (IOException | RuntimeException ignore) {
+                // Keep the last known size
             }
         }
-        return new Size(80, 24);
+        return lastSize != null ? lastSize : UNKNOWN;
+    }
+
+    /** Returns true once for each resize to a size not reported before. */
+    private boolean resized() {
+        int count = winchCount;
+        if (count == seenWinch) return false;
+        seenWinch = count;
+        synchronized (sizeLock) {
+            Size s = currentSize();
+            if (s.equals(reportedSize)) return false;
+            reportedSize = s;
+            return true;
+        }
     }
 
     @Override
     public int read(int timeoutMs) throws IOException {
-        if (closing) return -1;
-        if (peekedByte != -2) {
-            int b = peekedByte;
-            peekedByte = -2;
-            return b;
-        }
-        try {
-            Integer b;
-            if (timeoutMs < 0) {
-                b = inputQueue.take();
-            } else if (timeoutMs == 0) {
-                b = inputQueue.poll();
-            } else {
-                b = inputQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
-            }
-            return b == null ? -2 : b;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return -2;
-        }
+        return next(timeoutMs, true);
     }
 
     @Override
     public int peek(int timeoutMs) throws IOException {
+        return next(timeoutMs, false);
+    }
+
+    private int next(int timeoutMs, boolean consume) {
         if (closing) return -1;
-        if (peekedByte != -2) return peekedByte;
-        int b = read(timeoutMs);
-        if (b >= 0) peekedByte = b;
+        int b = peeked;
+        if (b == -2) {
+            b = take(timeoutMs);
+            if (!consume) peeked = b;
+        } else if (consume) {
+            peeked = -2;
+        }
         return b;
+    }
+
+    /** Takes the next byte; reports a resize only when no input is waiting. */
+    private int take(int timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        try {
+            while (true) {
+                Integer b = inputQueue.poll();
+                if (b == null) {
+                    if (resized()) return RESIZED;
+                    if (timeoutMs < 0) {
+                        b = inputQueue.take();
+                    } else {
+                        long left = deadline - System.nanoTime();
+                        if (left > 0) b = inputQueue.poll(left, TimeUnit.NANOSECONDS);
+                        if (b == null) return -2;
+                    }
+                }
+                if (b != RESIZED) return b; // RESIZED in the queue only wakes the reader
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return -2;
+        }
     }
 
     @Override
@@ -173,15 +226,12 @@ public final class LegacyUnixTerminal implements Terminal {
     }
 
     @Override
-    public void onResize(Consumer<Size> handler) {
-        this.resizeHandler = handler;
-    }
-
-    @Override
     public synchronized void close() throws IOException {
         if (closing) return;
         closing = true;
-        resizeHandler = null;
+        synchronized (OPEN) {
+            OPEN.remove(this);
+        }
         inputQueue.offer(-1);
         pumpThread.interrupt();
         try (InputStream ttyInput = input;
@@ -300,8 +350,12 @@ public final class LegacyUnixTerminal implements Terminal {
     // classes, methods and proxy used here are registered in
     // META-INF/native-image/org.codejive.miniterm/miniterm/reachability-metadata.json.
 
-    private void registerSigwinch() {
-        final LegacyUnixTerminal self = this;
+    private static void registerSigwinch(LegacyUnixTerminal terminal) {
+        synchronized (OPEN) {
+            OPEN.add(terminal);
+            if (winchRegistered) return;
+            winchRegistered = true;
+        }
         try {
             Class<?> signalClass = Class.forName("sun.misc.Signal");
             Class<?> handlerClass = Class.forName("sun.misc.SignalHandler");
@@ -310,28 +364,23 @@ public final class LegacyUnixTerminal implements Terminal {
                     java.lang.reflect.Proxy.newProxyInstance(
                             handlerClass.getClassLoader(),
                             new Class<?>[] {handlerClass},
-                            new java.lang.reflect.InvocationHandler() {
-                                public Object invoke(
-                                        Object proxy,
-                                        java.lang.reflect.Method method,
-                                        Object[] args) {
-                                    if ("handle".equals(method.getName())) {
-                                        Consumer<Size> h = self.resizeHandler;
-                                        if (h != null) {
-                                            try {
-                                                h.accept(self.size());
-                                            } catch (IOException ignore) {
-                                            }
+                            (proxy, method, args) -> {
+                                if ("handle".equals(method.getName())) {
+                                    winchCount++;
+                                    synchronized (OPEN) {
+                                        for (LegacyUnixTerminal t : OPEN) {
+                                            t.inputQueue.offer(RESIZED);
                                         }
                                     }
-                                    return null;
                                 }
+                                return null;
                             });
             signalClass
                     .getMethod("handle", signalClass, handlerClass)
                     .invoke(null, signal, handler);
+            winchInstalled = true;
         } catch (Exception ignore) {
-            // SIGWINCH not available in this JVM — resize notifications will not fire
+            // SIGWINCH not available in this JVM: no resize notifications, and no size cache
         }
     }
 }

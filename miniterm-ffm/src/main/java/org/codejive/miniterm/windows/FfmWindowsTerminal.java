@@ -16,7 +16,6 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.VarHandle;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.util.function.Consumer;
 import org.codejive.miniterm.Terminal;
 
 /**
@@ -26,6 +25,8 @@ import org.codejive.miniterm.Terminal;
  * functions.
  */
 public final class FfmWindowsTerminal implements Terminal {
+    private static final Size UNKNOWN = new Size(0, 0);
+
     private final Arena arena;
     private final MemorySegment inputHandle;
     private final MemorySegment outputHandle;
@@ -36,7 +37,17 @@ public final class FfmWindowsTerminal implements Terminal {
     private int savedInputMode;
     private int savedOutputMode;
     private boolean rawModeEnabled;
-    private volatile Consumer<Size> resizeHandler;
+
+    // Resize tracking: fillInput() counts resize events, next() reports them.
+    private int resizeCount;
+    private int seenResizes;
+    private boolean resizeReady; // a peek() returned RESIZED; the next read() returns it too
+    private Size lastSize;
+    private Size reportedSize;
+    // ENABLE_WINDOW_INPUT is set on the first read, so querySize() leaves the console mode alone.
+    private boolean windowInput;
+    // The console lacked ENABLE_WINDOW_INPUT before this terminal set it; clear it on close.
+    private boolean clearWindowInput;
 
     // UTF-8 bytes of key input not yet returned by read()
     private byte[] pendingInput = new byte[16];
@@ -127,7 +138,10 @@ public final class FfmWindowsTerminal implements Terminal {
             return;
         }
 
-        boolean inputRestored = Kernel32.setConsoleMode(inputHandle, savedInputMode) != 0;
+        // Keep resize events on if the first read already asked for them
+        int inputMode =
+                windowInput ? savedInputMode | Kernel32.ENABLE_WINDOW_INPUT : savedInputMode;
+        boolean inputRestored = Kernel32.setConsoleMode(inputHandle, inputMode) != 0;
         boolean outputRestored = Kernel32.setConsoleMode(outputHandle, savedOutputMode) != 0;
         if (!inputRestored || !outputRestored) {
             throw new IOException("Failed to restore Windows console modes");
@@ -137,49 +151,90 @@ public final class FfmWindowsTerminal implements Terminal {
     }
 
     @Override
-    public Size size() throws IOException {
-        if (Kernel32.getConsoleScreenBufferInfo(outputHandle, screenBufferInfo) == 0) {
-            throw new RuntimeException(
-                    "Failed to get console screen buffer info (error="
-                            + Kernel32.getLastError()
-                            + ")");
+    public synchronized Size size() {
+        var s = currentSize();
+        if (reportedSize == null) reportedSize = s;
+        return s;
+    }
+
+    /** Returns the size of the visible window, or the last known size if it cannot be read. */
+    private Size currentSize() { // callers hold the lock
+        if (arena.scope().isAlive()
+                && Kernel32.getConsoleScreenBufferInfo(outputHandle, screenBufferInfo) != 0) {
+            var left = (short) Kernel32.CSBI_WINDOW_LEFT.get(screenBufferInfo, 0L);
+            var right = (short) Kernel32.CSBI_WINDOW_RIGHT.get(screenBufferInfo, 0L);
+            var top = (short) Kernel32.CSBI_WINDOW_TOP.get(screenBufferInfo, 0L);
+            var bottom = (short) Kernel32.CSBI_WINDOW_BOTTOM.get(screenBufferInfo, 0L);
+            var cols = right - left + 1;
+            var rows = bottom - top + 1;
+            if (cols > 0 && rows > 0) {
+                lastSize = new Size(cols, rows);
+            }
         }
+        return lastSize != null ? lastSize : UNKNOWN;
+    }
 
-        var left = (short) Kernel32.CSBI_WINDOW_LEFT.get(screenBufferInfo, 0L);
-        var right = (short) Kernel32.CSBI_WINDOW_RIGHT.get(screenBufferInfo, 0L);
-        var top = (short) Kernel32.CSBI_WINDOW_TOP.get(screenBufferInfo, 0L);
-        var bottom = (short) Kernel32.CSBI_WINDOW_BOTTOM.get(screenBufferInfo, 0L);
-
-        var cols = right - left + 1;
-        var rows = bottom - top + 1;
-
-        if (cols > 0 && rows > 0) {
-            return new Size(cols, rows);
+    /** Returns true once for each resize to a size not reported before. */
+    private boolean resized() {
+        if (resizeCount == seenResizes) return false;
+        seenResizes = resizeCount;
+        synchronized (this) {
+            var s = currentSize();
+            if (s.equals(reportedSize)) return false;
+            reportedSize = s;
+            return true;
         }
-        throw new RuntimeException("Invalid console size");
     }
 
     @Override
     public int read(int timeoutMs) throws IOException {
-        int b = peek(timeoutMs);
-        if (b >= 0) pendingInputStart++;
-        return b;
+        return next(timeoutMs, true);
     }
 
     @Override
     public int peek(int timeoutMs) throws IOException {
+        return next(timeoutMs, false);
+    }
+
+    private int next(int timeoutMs, boolean consume) throws IOException {
+        if (!arena.scope().isAlive()) return -1;
+        if (resizeReady) {
+            resizeReady = !consume;
+            return RESIZED;
+        }
         if (pendingInputStart == pendingInputEnd) {
-            fillInput(timeoutMs);
+            if (fillInput(timeoutMs)) {
+                resizeReady = !consume;
+                return RESIZED;
+            }
             if (pendingInputStart == pendingInputEnd) return -2;
         }
-        return pendingInput[pendingInputStart] & 0xFF;
+        int b = pendingInput[pendingInputStart] & 0xFF;
+        if (consume) pendingInputStart++;
+        return b;
+    }
+
+    /** Asks the console for resize events, the first time input is read. */
+    private synchronized void enableWindowInput() {
+        if (windowInput) return;
+        windowInput = true;
+        if (Kernel32.getConsoleMode(inputHandle, intBuffer) == 0) return;
+        int mode = intBuffer.get(ValueLayout.JAVA_INT, 0);
+        int original = rawModeEnabled ? savedInputMode : mode;
+        if ((mode & Kernel32.ENABLE_WINDOW_INPUT) == 0) {
+            Kernel32.setConsoleMode(inputHandle, mode | Kernel32.ENABLE_WINDOW_INPUT);
+        }
+        clearWindowInput = (original & Kernel32.ENABLE_WINDOW_INPUT) == 0;
     }
 
     /**
      * Reads console events until a key event yields input bytes or the timeout expires. Key
      * characters arrive as UTF-16 units and are queued as UTF-8 bytes.
+     *
+     * @return true if no input is waiting and the terminal was resized
      */
-    private void fillInput(int timeoutMs) throws IOException {
+    private boolean fillInput(int timeoutMs) throws IOException {
+        if (!windowInput) enableWindowInput();
         pendingInputStart = 0;
         pendingInputEnd = 0;
         long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
@@ -188,17 +243,18 @@ public final class FfmWindowsTerminal implements Terminal {
                 throw new RuntimeException("Failed to get number of console input events");
             }
             if (intBuffer.get(ValueLayout.JAVA_INT, 0) == 0) {
+                if (resized()) return true;
                 int waitMs = timeoutMs;
                 if (timeoutMs > 0) {
                     waitMs = (int) Math.max(0, (deadline - System.nanoTime()) / 1_000_000L);
                 }
                 if (waitMs == 0) {
-                    return; // Non-blocking or timed out, no data
+                    return false; // Non-blocking or timed out, no data
                 }
                 // A negative timeout is INFINITE (0xFFFFFFFF) for WaitForSingleObject
                 var waitResult = Kernel32.waitForSingleObject(inputHandle, waitMs);
                 if (waitResult == Kernel32.WAIT_TIMEOUT) {
-                    return;
+                    return false;
                 }
                 if (waitResult == Kernel32.WAIT_FAILED) {
                     throw new RuntimeException(
@@ -231,12 +287,10 @@ public final class FfmWindowsTerminal implements Terminal {
                     }
                 }
             } else if (eventType == Kernel32.WINDOW_BUFFER_SIZE_EVENT) {
-                var handler = resizeHandler;
-                if (handler != null) {
-                    handler.accept(size());
-                }
+                resizeCount++;
             }
         }
+        return false;
     }
 
     /** Queues a UTF-16 unit as UTF-8 bytes, pairing surrogates across key events. */
@@ -344,11 +398,6 @@ public final class FfmWindowsTerminal implements Terminal {
     }
 
     @Override
-    public void onResize(Consumer<Size> handler) {
-        this.resizeHandler = handler;
-    }
-
-    @Override
     public synchronized void close() throws IOException {
         if (!arena.scope().isAlive()) {
             return;
@@ -356,6 +405,10 @@ public final class FfmWindowsTerminal implements Terminal {
         try {
             disableRawMode();
         } finally {
+            if (clearWindowInput && Kernel32.getConsoleMode(inputHandle, intBuffer) != 0) {
+                int mode = intBuffer.get(ValueLayout.JAVA_INT, 0);
+                Kernel32.setConsoleMode(inputHandle, mode & ~Kernel32.ENABLE_WINDOW_INPUT);
+            }
             arena.close();
             rawModeEnabled = false;
         }

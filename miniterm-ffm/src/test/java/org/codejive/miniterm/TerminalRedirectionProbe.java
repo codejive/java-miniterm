@@ -19,7 +19,10 @@ public final class TerminalRedirectionProbe {
             try (Terminal terminal = Terminal.create()) {
                 throw new AssertionError("Created a terminal without a controlling TTY");
             } catch (IOException expected) {
-                check(Terminal.querySize() == null, "Unexpected terminal size without a TTY");
+                var size = Terminal.querySize();
+                check(
+                        size.width == 0 && size.height == 0,
+                        "Unexpected terminal size without a TTY: " + size);
             }
             return;
         }

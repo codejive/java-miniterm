@@ -17,7 +17,7 @@ public class PrintAnsi {
             String token;
             while ((token = reader.read()) != null) {
                 if (token.isEmpty()) {
-                    System.out.println("Timeout");
+                    System.out.println("Resized: " + terminal.size());
                     continue;
                 } else if (token.startsWith("\u001b")) {
                     if (token.equals("\u001b[A")) {
