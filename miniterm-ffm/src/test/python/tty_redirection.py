@@ -58,11 +58,14 @@ def check_attached(command, directory):
                     if exc.errno != errno.EIO:
                         raise
 
-            if not sent_q and b"READY\n" in transcript:
-                assert termios.tcgetattr(slave)[3] & (termios.ICANON | termios.ECHO) == 0
+            # Raw mode keeps output processing, so the PTY's default ONLCR turns \n into \r\n.
+            if not sent_q and b"READY\r\n" in transcript:
+                raw_modes = termios.tcgetattr(slave)
+                assert raw_modes[3] & (termios.ICANON | termios.ECHO) == 0
+                assert raw_modes[1] == original_modes[1], "Raw mode changed output flags"
                 os.write(master, b"q")
                 sent_q = True
-            if not sent_x and b"WAITING\n" in transcript:
+            if not sent_x and b"WAITING\r\n" in transcript:
                 os.write(master, b"x")
                 sent_x = True
             if not checked and (directory / "closed").exists():
@@ -77,7 +80,8 @@ def check_attached(command, directory):
 
         assert status == 0, f"Child JVM failed or timed out (wait status {status})"
         assert sent_q and sent_x and checked
-        assert transcript == b"TTY string\nTTY bytes\nREADY\nWAITING\n", repr(transcript)
+        expected = b"TTY string\r\nTTY bytes\r\nREADY\r\nWAITING\r\n"
+        assert transcript == expected, repr(transcript)
         assert (directory / "output").read_bytes() == b"redirected output\n"
     except Exception:
         print(f"PTY transcript: {bytes(transcript)!r}", file=sys.stderr)
