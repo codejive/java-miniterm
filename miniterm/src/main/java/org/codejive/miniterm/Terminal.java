@@ -200,33 +200,29 @@ public interface Terminal extends Appendable, AutoCloseable {
      *   <li>Can be overridden via system properties:
      *       <ul>
      *         <li>{@code miniterm.terminal.type}: "windows" or "unix"
-     *         <li>{@code miniterm.terminal.class}: specific fully-qualified class name
+     *         <li>{@code miniterm.terminal.class}: specific fully-qualified class name, created by
+     *             reflection. In a GraalVM native image, the application must register that class's
+     *             no-argument constructor for reflection.
      *       </ul>
      * </ol>
      *
      * <p>For FFM-based (Java 22+) implementations, use the {@code miniterm-ffm} artifact instead.
      */
     public static Terminal create() throws IOException {
-        String os = System.getProperty("os.name", "").toLowerCase();
-        String ostype = os.contains("windows") ? "windows" : "unix";
-        String term = System.getProperty("miniterm.terminal.type", ostype);
-        String[] classNames =
-                "windows".equals(term)
-                        ? new String[] {"org.codejive.miniterm.windows.LegacyWindowsTerminal"}
-                        : new String[] {"org.codejive.miniterm.unix.LegacyUnixTerminal"};
         String override = System.getProperty("miniterm.terminal.class");
-        if (override != null) {
-            classNames = new String[] {override};
-        }
-        Throwable last = null;
-        for (String className : classNames) {
-            try {
-                return (Terminal) Class.forName(className).getDeclaredConstructor().newInstance();
-            } catch (ReflectiveOperationException | Error e) {
-                last = e;
+        try {
+            if (override != null) {
+                return (Terminal) Class.forName(override).getDeclaredConstructor().newInstance();
             }
+            String os = System.getProperty("os.name", "").toLowerCase();
+            String ostype = os.contains("windows") ? "windows" : "unix";
+            String term = System.getProperty("miniterm.terminal.type", ostype);
+            return "windows".equals(term)
+                    ? new org.codejive.miniterm.windows.LegacyWindowsTerminal()
+                    : new org.codejive.miniterm.unix.LegacyUnixTerminal();
+        } catch (ReflectiveOperationException | LinkageError e) {
+            throw new IOException(
+                    "Failed to create terminal for platform: " + System.getProperty("os.name"), e);
         }
-        throw new IOException(
-                "Failed to create terminal for platform: " + System.getProperty("os.name"), last);
     }
 }
