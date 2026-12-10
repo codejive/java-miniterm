@@ -11,6 +11,8 @@ jobs:
   build:
     runs-on: ${{ matrix.os }}
     strategy:
+      # Let every OS finish so one platform's failure doesn't hide another's.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
 
