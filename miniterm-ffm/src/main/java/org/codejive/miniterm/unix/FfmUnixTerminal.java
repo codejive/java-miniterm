@@ -46,8 +46,6 @@ public final class FfmUnixTerminal implements Terminal {
 
     private static final VarHandle TERMIOS_IFLAG =
             LibC.TERMIOS_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("c_iflag"));
-    private static final VarHandle TERMIOS_OFLAG =
-            LibC.TERMIOS_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("c_oflag"));
     private static final VarHandle TERMIOS_CFLAG =
             LibC.TERMIOS_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("c_cflag"));
     private static final VarHandle TERMIOS_LFLAG =
@@ -189,14 +187,7 @@ public final class FfmUnixTerminal implements Terminal {
         return null;
     }
 
-    /**
-     * Enables raw mode on the terminal.
-     *
-     * <p>Raw mode disables line buffering, echo, and signal processing, allowing direct
-     * character-by-character input.
-     *
-     * @throws IOException if raw mode cannot be enabled
-     */
+    /** {@inheritDoc} */
     public void enableRawMode() throws IOException {
         if (rawModeEnabled) {
             return;
@@ -209,15 +200,11 @@ public final class FfmUnixTerminal implements Terminal {
 
         // Get current flags
         var iflag = getTermiosFlag(TERMIOS_IFLAG);
-        var oflag = getTermiosFlag(TERMIOS_OFLAG);
         var cflag = getTermiosFlag(TERMIOS_CFLAG);
         var lflag = getTermiosFlag(TERMIOS_LFLAG);
 
         // Disable various input processing
         iflag &= ~(LibC.BRKINT | LibC.ICRNL | LibC.INPCK | LibC.ISTRIP | LibC.IXON);
-
-        // Disable output processing
-        oflag &= ~(LibC.OPOST);
 
         // Set character size to 8 bits
         cflag |= LibC.CS8;
@@ -227,7 +214,6 @@ public final class FfmUnixTerminal implements Terminal {
 
         // Set the modified flags
         setTermiosFlag(TERMIOS_IFLAG, iflag);
-        setTermiosFlag(TERMIOS_OFLAG, oflag);
         setTermiosFlag(TERMIOS_CFLAG, cflag);
         setTermiosFlag(TERMIOS_LFLAG, lflag);
 
@@ -653,9 +639,6 @@ final class LibC {
 
     /** Input flag: strip eighth bit off input characters. */
     static final int ISTRIP = PlatformConstants.ISTRIP;
-
-    /** Output flag: enable implementation-defined output processing. */
-    static final int OPOST = PlatformConstants.OPOST;
 
     /** Control flag: set character size to 8 bits. */
     static final int CS8 = PlatformConstants.CS8;
@@ -1129,9 +1112,6 @@ final class PlatformConstants {
 
     /** Input flag: strip eighth bit off input characters. */
     static final int ISTRIP = 0x00000020; // Same on both
-
-    /** Output flag: enable implementation-defined output processing. */
-    static final int OPOST = 0x00000001; // Same on both
 
     /** Control flag: set character size to 8 bits. */
     static final int CS8 = IS_MACOS ? 0x00000300 : 0x00000030;
