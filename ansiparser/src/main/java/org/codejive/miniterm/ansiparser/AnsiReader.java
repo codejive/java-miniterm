@@ -20,7 +20,7 @@ public final class AnsiReader {
      * non-ASCII text are not needed (for example to read legacy X10 mouse reports). For a terminal
      * or other UTF-8 byte source use {@link #forUtf8(IntReader)} instead.
      *
-     * @param source raw character reader; negative values signal EOF or timeout
+     * @param source raw character reader; negative values follow the rule in {@link IntReader}
      */
     public AnsiReader(IntReader source) {
         this.source = source;
@@ -37,7 +37,8 @@ public final class AnsiReader {
      * <p>Decoding works as described for {@link CodepointReader}. Keep one reader per input stream,
      * so a character cut off by a timeout is completed by the next read.
      *
-     * @param source byte reader returning 0–255; negative values signal EOF or timeout
+     * @param source byte reader returning 0–255; negative values follow the rule in {@link
+     *     IntReader}
      * @return a reader that decodes {@code source} as UTF-8
      */
     public static AnsiReader forUtf8(IntReader source) {
@@ -47,8 +48,9 @@ public final class AnsiReader {
     /**
      * Reads the next token from the supplier and returns it as a {@code String}.
      *
-     * @return the token, an empty string to indicate a timeout or {@code null} for EOF before any
-     *     character was read
+     * @return the token, {@code null} for EOF before any character was read, or an empty string for
+     *     a timeout or another signal from the source (use {@link #read(Appendable)} to tell them
+     *     apart)
      * @throws IOException if {@code source} throws an {@code IOException}
      */
     public String read() throws IOException {
@@ -63,8 +65,8 @@ public final class AnsiReader {
      * returns that value immediately without touching {@code appendable}.
      *
      * @param appendable target to which the token is appended
-     * @return {@code 0} on success, or the negative value returned by the supplier if it signalled
-     *     EOF/timeout before any character was read
+     * @return {@code 0} on success, or the negative value returned by the supplier ({@link
+     *     IntReader#EOF}, {@link IntReader#TIMEOUT} or another signal)
      * @throws IOException if {@code appendable} throws an {@code IOException}
      */
     public int read(Appendable appendable) throws IOException {

@@ -15,8 +15,9 @@ import org.codejive.miniterm.colors.Color.RgbColor;
  *
  * <p>All query methods require the terminal to be in <em>raw mode</em> so that the response can be
  * read back without line-buffering. The {@link IntReader} passed to query methods must return
- * negative values on timeout or EOF; a typical implementation wraps the terminal's read method with
- * a per-call timeout:
+ * {@link IntReader#TIMEOUT} or {@link IntReader#EOF} when no more data arrives. Other negative
+ * values (such as a terminal resize) are skipped. A typical implementation wraps the terminal's
+ * read method with a per-call timeout:
  *
  * <pre>{@code
  * terminal.enableRawMode();
@@ -156,7 +157,7 @@ public final class TermColors {
      * Queries the terminal foreground (text) colour (OSC 10).
      *
      * @param out writable channel to the terminal
-     * @param in readable channel from the terminal; negative values signal timeout or EOF
+     * @param in readable channel from the terminal; negative values follow {@link IntReader}
      * @return the current foreground colour, or {@code null} if the terminal did not respond
      * @throws IOException if writing fails
      */
@@ -169,7 +170,7 @@ public final class TermColors {
      * Queries the terminal background colour (OSC 11).
      *
      * @param out writable channel to the terminal
-     * @param in readable channel from the terminal; negative values signal timeout or EOF
+     * @param in readable channel from the terminal; negative values follow {@link IntReader}
      * @return the current background colour, or {@code null} if the terminal did not respond
      * @throws IOException if writing fails
      */
@@ -182,7 +183,7 @@ public final class TermColors {
      * Queries the terminal cursor colour (OSC 12).
      *
      * @param out writable channel to the terminal
-     * @param in readable channel from the terminal; negative values signal timeout or EOF
+     * @param in readable channel from the terminal; negative values follow {@link IntReader}
      * @return the current cursor colour, or {@code null} if the terminal did not respond
      * @throws IOException if writing fails
      */
@@ -195,7 +196,7 @@ public final class TermColors {
      * Queries a single palette colour by index (OSC 4).
      *
      * @param out writable channel to the terminal
-     * @param in readable channel from the terminal; negative values signal timeout or EOF
+     * @param in readable channel from the terminal; negative values follow {@link IntReader}
      * @param index palette colour index 0–255
      * @return the current colour at {@code index}, or {@code null} if the terminal did not respond
      * @throws IllegalArgumentException if {@code index} is out of range
@@ -214,7 +215,7 @@ public final class TermColors {
      * {@code null}.
      *
      * @param out writable channel to the terminal
-     * @param in readable channel from the terminal; negative values signal timeout or EOF
+     * @param in readable channel from the terminal; negative values follow {@link IntReader}
      * @return a 256-element array of colours; entries may be {@code null} if the terminal did not
      *     respond for that index
      * @throws IOException if writing fails
@@ -233,7 +234,7 @@ public final class TermColors {
      * populated. Unresponded entries are {@code null}.
      *
      * @param out writable channel to the terminal
-     * @param in readable channel from the terminal; negative values signal timeout or EOF
+     * @param in readable channel from the terminal; negative values follow {@link IntReader}
      * @param indices palette indices to query (each 0–255)
      * @return a 256-element array; only queried and responded entries are non-{@code null}
      * @throws IllegalArgumentException if any index is out of range
@@ -262,9 +263,12 @@ public final class TermColors {
         int maxAttempts = requestedCount * 2 + 32;
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
             StringBuilder sb = new StringBuilder();
-            AnsiParser.parse(sb, in, AnsiParser.MAX_SEQUENCE_LENGTH);
+            int r = AnsiParser.parse(sb, in, AnsiParser.MAX_SEQUENCE_LENGTH);
             String seq = sb.toString();
-            if (seq.isEmpty()) break; // timeout — terminal has no more responses
+            if (seq.isEmpty()) {
+                if (r == IntReader.EOF || r == IntReader.TIMEOUT) break; // no more responses
+                continue; // another signal (e.g. a resize): keep waiting
+            }
 
             if (!seq.startsWith(OSC)) continue;
             String body = oscBody(seq);
@@ -570,9 +574,12 @@ public final class TermColors {
             throws IOException {
         for (int attempt = 0; attempt < 32; attempt++) {
             StringBuilder sb = new StringBuilder();
-            AnsiParser.parse(sb, in, AnsiParser.MAX_SEQUENCE_LENGTH);
+            int r = AnsiParser.parse(sb, in, AnsiParser.MAX_SEQUENCE_LENGTH);
             String seq = sb.toString();
-            if (seq.isEmpty()) return null; // timeout
+            if (seq.isEmpty()) {
+                if (r == IntReader.EOF || r == IntReader.TIMEOUT) return null; // no response
+                continue; // another signal (e.g. a resize): keep waiting
+            }
             RgbColor c = parser.apply(seq);
             if (c != null) return c;
         }

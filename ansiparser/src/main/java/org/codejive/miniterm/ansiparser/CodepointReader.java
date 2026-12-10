@@ -13,9 +13,10 @@ import java.io.IOException;
  * }</pre>
  *
  * <p>Each {@link #read()} returns one code point (0 to 0x10FFFF), or the negative value returned by
- * the source. Malformed input is returned as U+FFFD (the replacement character). A timeout in the
- * middle of a multi-byte sequence returns the timeout value and keeps the bytes read so far, so the
- * next call continues the same character. EOF in the middle of a sequence returns U+FFFD first.
+ * the source (see {@link IntReader}). Malformed input is returned as U+FFFD (the replacement
+ * character). A timeout or other signal in the middle of a multi-byte sequence is returned as is,
+ * and the bytes read so far are kept, so the next call continues the same character. EOF in the
+ * middle of a sequence returns U+FFFD first.
  *
  * <p>Escape sequences sent by terminals in response to queries are plain ASCII and pass through
  * unchanged. Legacy X10 mouse reports are not UTF-8: coordinates above 95 arrive as single bytes of
@@ -35,7 +36,8 @@ public final class CodepointReader implements IntReader {
     /**
      * Creates a decoder that reads bytes from {@code source}.
      *
-     * @param source byte reader returning 0–255; negative values signal EOF or timeout
+     * @param source byte reader returning 0–255; negative values follow the rule in {@link
+     *     IntReader}
      */
     public CodepointReader(IntReader source) {
         this.source = source;
@@ -59,7 +61,7 @@ public final class CodepointReader implements IntReader {
                 b = source.read();
             }
             if (b < 0) {
-                if (b == -1 && needed > 0) {
+                if (b == EOF && needed > 0) {
                     needed = 0;
                     return REPLACEMENT;
                 }

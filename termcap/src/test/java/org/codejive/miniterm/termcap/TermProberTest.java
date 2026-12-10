@@ -3,6 +3,7 @@ package org.codejive.miniterm.termcap;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.io.IOException;
+import org.codejive.miniterm.ansiparser.IntReader;
 import org.junit.jupiter.api.Test;
 
 class TermProberTest {
@@ -74,6 +75,42 @@ class TermProberTest {
     @Test
     void isDA2QueryResult_null_returnsFalse() {
         assertThat(TermProber.isDA2QueryResult(null)).isFalse();
+    }
+
+    // ── probe ─────────────────────────────────────────────────────────────
+
+    @Test
+    void probe_skipsSignalBeforeResponse() throws IOException {
+        // -3 (a signal such as Terminal.RESIZED) arrives before the DA1 reply; DA2 then times out
+        String reply = "\033[?29c";
+        int[] pos = {-1};
+        IntReader in =
+                () -> {
+                    int i = pos[0]++;
+                    if (i < 0) return -3;
+                    return i < reply.length() ? reply.charAt(i) : IntReader.TIMEOUT;
+                };
+        TermCaps caps =
+                TermProber.probe(TermCaps.builder().colors(0).build(), new StringBuilder(), in);
+        assertThat(caps.colors()).isGreaterThanOrEqualTo(256);
+    }
+
+    @Test
+    void probe_timeout_leavesBaseUnchanged() throws IOException {
+        TermCaps caps =
+                TermProber.probe(
+                        TermCaps.builder().colors(0).build(),
+                        new StringBuilder(),
+                        () -> IntReader.TIMEOUT);
+        assertThat(caps.colors()).isEqualTo(0);
+    }
+
+    @Test
+    void probe_onlySignals_terminates() throws IOException {
+        TermCaps caps =
+                TermProber.probe(
+                        TermCaps.builder().colors(0).build(), new StringBuilder(), () -> -3);
+        assertThat(caps.colors()).isEqualTo(0);
     }
 
     // ── applyDA1 ──────────────────────────────────────────────────────────

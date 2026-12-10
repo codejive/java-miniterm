@@ -98,7 +98,8 @@ public final class TermProber {
      *
      * @param out writable channel to the terminal (e.g. a {@code Terminal} instance)
      * @param in readable channel from the terminal with per-call timeout semantics: negative return
-     *     values signal EOF ({@code -1}) or timeout ({@code -2})
+     *     values follow the rule in {@link IntReader}; signals other than EOF and timeout are
+     *     skipped
      * @return refined {@link TermCaps}
      * @throws IOException if writing to {@code out} fails
      */
@@ -271,14 +272,13 @@ public final class TermProber {
         for (int attempts = 0; attempts < 32; attempts++) {
             StringBuilder sb = new StringBuilder();
             int result = AnsiParser.parse(sb, in, AnsiParser.MAX_SEQUENCE_LENGTH);
-            if (result == -1) {
-                // EOF
+            if (result == IntReader.EOF) {
                 return null;
             }
             String seq = sb.toString();
             if (seq.isEmpty()) {
-                // Timeout — no response
-                return null;
+                if (result == IntReader.TIMEOUT) return null; // no response
+                continue; // another signal (e.g. a resize): keep waiting
             }
             if (seq.length() > 1 && seq.charAt(seq.length() - 1) == terminator) {
                 return seq;
