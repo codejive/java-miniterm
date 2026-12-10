@@ -4,6 +4,8 @@
 
 Its Java module name is `org.codejive.miniterm`, the same as [`miniterm-ffm`](../miniterm-ffm/README.md), so you can swap one artifact for the other on the module path without changing `module-info.java`.
 
+It works in GraalVM native images without extra configuration: the jar includes the reachability metadata it needs.
+
 ## Usage
 
 ```java

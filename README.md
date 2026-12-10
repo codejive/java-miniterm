@@ -8,6 +8,8 @@ Two variants are available:
 
 Both variants have the same API and the same Java module name, `org.codejive.miniterm`, so you can swap one for the other on the classpath or the module path without changing any code or `module-info.java`.
 
+For GraalVM native images, use `miniterm`: it ships the native-image metadata it needs. `miniterm-ffm` doesn't support native images yet.
+
 **Philosophy** : these modules, and the project in general, have been expressly created to be as minimal as possible, it only offers the most essential functionality that is missing from Java to be able to use the features of a modern Terminal. Several other projects exist that do this as well, but they normally come with a whole bunch of other things that you might not need. `miniterm` on the other hand *only* does the work that you can't do with standard Java APIs. Everything else can be built on top.
 
 And then we have utility modules (the "built on top"):

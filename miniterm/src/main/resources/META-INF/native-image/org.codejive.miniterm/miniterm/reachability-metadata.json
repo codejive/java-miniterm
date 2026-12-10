@@ -1,0 +1,26 @@
+{
+  "reflection": [
+    {
+      "condition": { "typeReached": "org.codejive.miniterm.unix.LegacyUnixTerminal" },
+      "type": "sun.misc.Signal",
+      "methods": [
+        { "name": "<init>", "parameterTypes": ["java.lang.String"] },
+        { "name": "handle", "parameterTypes": ["sun.misc.Signal", "sun.misc.SignalHandler"] }
+      ]
+    },
+    {
+      "condition": { "typeReached": "org.codejive.miniterm.unix.LegacyUnixTerminal" },
+      "type": "sun.misc.SignalHandler"
+    },
+    {
+      "condition": { "typeReached": "org.codejive.miniterm.unix.LegacyUnixTerminal" },
+      "type": { "proxy": ["sun.misc.SignalHandler"] }
+    }
+  ],
+  "resources": [
+    {
+      "condition": { "typeReached": "org.codejive.miniterm.windows.LegacyWindowsTerminal" },
+      "glob": "native/windows-*/miniterm-console.dll"
+    }
+  ]
+}

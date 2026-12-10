@@ -45,6 +45,8 @@ while (true) {
 
 `miniterm-ffm` uses the same Java module name as `miniterm` (`org.codejive.miniterm`), so switching between the two artifacts needs no `module-info.java` change.
 
+GraalVM native images aren't supported yet. Use [`miniterm`](../miniterm/README.md) there instead.
+
 ### JBang
 
 ```java

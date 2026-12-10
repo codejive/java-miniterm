@@ -296,6 +296,9 @@ public final class LegacyUnixTerminal implements Terminal {
     }
 
     // --- SIGWINCH (resize) support via reflection ---
+    // Reflection because sun.misc is not in the --release 8 API. For GraalVM native image, the
+    // classes, methods and proxy used here are registered in
+    // META-INF/native-image/org.codejive.miniterm/miniterm/reachability-metadata.json.
 
     private void registerSigwinch() {
         final LegacyUnixTerminal self = this;
