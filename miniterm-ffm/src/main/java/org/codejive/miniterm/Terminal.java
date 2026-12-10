@@ -6,7 +6,6 @@ package org.codejive.miniterm;
 
 import java.io.IOException;
 import java.nio.charset.Charset;
-import java.util.function.Consumer;
 
 /**
  * Platform-independent terminal operations interface.
@@ -15,6 +14,33 @@ import java.util.function.Consumer;
  * (Linux/macOS) and Windows platforms.
  */
 public interface Terminal extends Appendable, AutoCloseable {
+
+    /**
+     * Returned by {@link #read(int)} and {@link #peek(int)} when the terminal has been resized.
+     *
+     * <p>It is returned once the input that arrived before it has been read, so it never splits a
+     * character or an escape sequence. Several resizes in a row give a single {@code RESIZED}, and
+     * only a size that differs from the last one seen (through {@link #size()} or an earlier {@code
+     * RESIZED}) is reported. Call {@link #size()} to get the new size. While input keeps arriving
+     * without a pause, the notification waits until it stops.
+     *
+     * <p>Resizes are reported in and out of raw mode. Limits:
+     *
+     * <ul>
+     *   <li>On Unix, resizes are detected with a {@code SIGWINCH} handler installed once per JVM.
+     *       If another library replaces that handler, resizes are no longer reported and the cached
+     *       size of the legacy backend is no longer updated.
+     *   <li>On Windows, the classic console host (conhost) with a scrollback buffer taller than the
+     *       window does not report a change of only the window height. {@link #size()} still
+     *       returns the correct size. Windows Terminal is not affected.
+     * </ul>
+     *
+     * <p>{@code AnsiReader} and {@code CodepointReader} of the {@code ansiparser} module pass this
+     * value up unchanged. {@code AnsiReader.read()}, the version that returns a {@code String},
+     * returns an empty string for it, the same as for a timeout. Use {@code
+     * AnsiReader.read(Appendable)} to tell them apart, or check {@link #size()} on an empty string.
+     */
+    int RESIZED = -3;
 
     /**
      * Enables raw input on the terminal.
@@ -47,21 +73,25 @@ public interface Terminal extends Appendable, AutoCloseable {
     /**
      * Gets the current terminal size.
      *
-     * @return the terminal size
-     * @throws IOException if the size cannot be determined
+     * <p>This is cheap enough to call for every frame: the legacy Unix backend caches the size
+     * until the terminal is resized. If the size cannot be read, the last known size is returned,
+     * also after {@link #close()}. A size of 0x0 means that it is unknown; the application decides
+     * what to do then.
+     *
+     * @return the terminal size, or 0x0 if it is unknown
      */
-    Size size() throws IOException;
+    Size size();
 
     /**
      * Helper function for when the only thing you need is the size of the terminal.
      *
-     * @return the terminal size, or null if it cannot be determined
+     * @return the terminal size, or 0x0 if it cannot be determined
      */
     static Size querySize() {
         try (Terminal term = Terminal.create()) {
             return term.size();
         } catch (IOException e) {
-            return null;
+            return new Size(0, 0);
         }
     }
 
@@ -80,16 +110,18 @@ public interface Terminal extends Appendable, AutoCloseable {
      * }</pre>
      *
      * @param timeoutMs timeout in milliseconds (-1 for infinite, 0 for non-blocking)
-     * @return the byte read (0–255), -1 for EOF, or -2 for timeout
+     * @return the byte read (0–255), -1 for EOF, -2 for timeout, or {@link #RESIZED} (-3) when the
+     *     terminal has been resized
      * @throws IOException if reading fails
      */
     int read(int timeoutMs) throws IOException;
 
     /**
-     * Peeks at the next byte of input without consuming it.
+     * Peeks at what the next {@link #read(int)} will return, without consuming it.
      *
      * @param timeoutMs timeout in milliseconds (-1 for infinite, 0 for non-blocking)
-     * @return the byte peeked (0–255), -1 for EOF, or -2 for timeout
+     * @return the byte peeked (0–255), -1 for EOF, -2 for timeout, or {@link #RESIZED} (-3) when
+     *     the terminal has been resized
      * @throws IOException if reading fails
      */
     int peek(int timeoutMs) throws IOException;
@@ -160,13 +192,6 @@ public interface Terminal extends Appendable, AutoCloseable {
      * @return true if raw mode is enabled
      */
     boolean rawModeEnabled();
-
-    /**
-     * Registers a handler to be called when the terminal is resized.
-     *
-     * @param handler the handler to call on resize, or null to remove
-     */
-    void onResize(Consumer<Size> handler);
 
     /**
      * Closes the terminal and releases resources.

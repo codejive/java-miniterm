@@ -8,7 +8,6 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
 import org.codejive.miniterm.Terminal;
 
 /** Windows terminal implementation using JNI via {@code miniterm-console.dll}. */
@@ -34,6 +33,8 @@ public final class LegacyWindowsTerminal implements Terminal {
     private static final int ALT_MASK = RIGHT_ALT_PRESSED | LEFT_ALT_PRESSED;
     private static final int CTRL_MASK = RIGHT_CTRL_PRESSED | LEFT_CTRL_PRESSED;
 
+    private static final Size UNKNOWN = new Size(0, 0);
+
     private final long inputHandle;
     private final long outputHandle;
     private final LinkedBlockingQueue<Integer> inputQueue = new LinkedBlockingQueue<Integer>();
@@ -44,8 +45,15 @@ public final class LegacyWindowsTerminal implements Terminal {
     private boolean rawModeEnabled;
     private boolean readingInput;
     private volatile boolean closing;
-    private volatile Consumer<Size> resizeHandler;
-    private int peekedByte = -2;
+    private int peeked = -2;
+
+    // Resize tracking: the pump counts resize events, the reader reports them.
+    private volatile int resizeCount;
+    private int seenResizes;
+    private Size lastSize;
+    private Size reportedSize;
+    // The console lacked ENABLE_WINDOW_INPUT before this terminal set it; clear it on close.
+    private boolean clearWindowInput;
     private char pendingHighSurrogate;
     private final byte[] pendingOutput = new byte[3];
     private int pendingOutputLength;
@@ -67,6 +75,12 @@ public final class LegacyWindowsTerminal implements Terminal {
                 throw new IllegalStateException("Failed to open Windows console output (CONOUT$)");
             }
             outputHandle = output;
+            // Report resizes in and out of raw mode. The pump reads from the start, so set it now.
+            int mode = WinConsoleNative.getConsoleMode(inputHandle);
+            if (mode != -1 && (mode & ENABLE_WINDOW_INPUT) == 0) {
+                clearWindowInput =
+                        WinConsoleNative.setConsoleMode(inputHandle, mode | ENABLE_WINDOW_INPUT);
+            }
             Thread pumpThread = new Thread(this::pump, "LegacyWindowsTerminalPump");
             pumpThread.setDaemon(true);
             pumpThread.start();
@@ -125,43 +139,80 @@ public final class LegacyWindowsTerminal implements Terminal {
     }
 
     @Override
-    public synchronized Size size() throws IOException {
-        ensureOpen();
-        int[] size = WinConsoleNative.getConsoleSize(outputHandle);
-        if (size == null) return new Size(80, 24);
-        return new Size(size[0], size[1]);
+    public synchronized Size size() {
+        Size s = currentSize();
+        if (reportedSize == null) reportedSize = s;
+        return s;
+    }
+
+    /** Returns the size of the visible window, or the last known size if it cannot be read. */
+    private Size currentSize() {
+        if (!closing) {
+            int[] size = WinConsoleNative.getConsoleSize(outputHandle);
+            if (size != null && size[0] > 0 && size[1] > 0) {
+                lastSize = new Size(size[0], size[1]);
+            }
+        }
+        return lastSize != null ? lastSize : UNKNOWN;
+    }
+
+    /** Returns true once for each resize to a size not reported before. */
+    private boolean resized() {
+        int count = resizeCount;
+        if (count == seenResizes) return false;
+        seenResizes = count;
+        synchronized (this) {
+            Size s = currentSize();
+            if (s.equals(reportedSize)) return false;
+            reportedSize = s;
+            return true;
+        }
     }
 
     @Override
     public int read(int timeoutMs) throws IOException {
-        if (closing) return -1;
-        if (peekedByte != -2) {
-            int b = peekedByte;
-            peekedByte = -2;
-            return b;
-        }
-        try {
-            Integer b;
-            if (timeoutMs < 0) {
-                b = inputQueue.take();
-            } else if (timeoutMs == 0) {
-                b = inputQueue.poll();
-            } else {
-                b = inputQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
-            }
-            return b == null ? -2 : b;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return -2;
-        }
+        return next(timeoutMs, true);
     }
 
     @Override
     public int peek(int timeoutMs) throws IOException {
-        if (peekedByte != -2) return peekedByte;
-        int b = read(timeoutMs);
-        if (b >= 0) peekedByte = b;
+        return next(timeoutMs, false);
+    }
+
+    private int next(int timeoutMs, boolean consume) {
+        if (closing) return -1;
+        int b = peeked;
+        if (b == -2) {
+            b = take(timeoutMs);
+            if (!consume) peeked = b;
+        } else if (consume) {
+            peeked = -2;
+        }
         return b;
+    }
+
+    /** Takes the next byte; reports a resize only when no input is waiting. */
+    private int take(int timeoutMs) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        try {
+            while (true) {
+                Integer b = inputQueue.poll();
+                if (b == null) {
+                    if (resized()) return RESIZED;
+                    if (timeoutMs < 0) {
+                        b = inputQueue.take();
+                    } else {
+                        long left = deadline - System.nanoTime();
+                        if (left > 0) b = inputQueue.poll(left, TimeUnit.NANOSECONDS);
+                        if (b == null) return -2;
+                    }
+                }
+                if (b != RESIZED) return b; // RESIZED in the queue only wakes the reader
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return -2;
+        }
     }
 
     @Override
@@ -227,11 +278,6 @@ public final class LegacyWindowsTerminal implements Terminal {
     }
 
     @Override
-    public void onResize(Consumer<Size> handler) {
-        this.resizeHandler = handler;
-    }
-
-    @Override
     public synchronized void close() throws IOException {
         if (closing) return;
         boolean interrupted = false;
@@ -252,6 +298,12 @@ public final class LegacyWindowsTerminal implements Terminal {
             disableRawMode();
         } finally {
             rawModeEnabled = false;
+            if (clearWindowInput) {
+                int mode = WinConsoleNative.getConsoleMode(inputHandle);
+                if (mode != -1) {
+                    WinConsoleNative.setConsoleMode(inputHandle, mode & ~ENABLE_WINDOW_INPUT);
+                }
+            }
             WinConsoleNative.closeHandle(outputHandle);
             WinConsoleNative.closeHandle(inputHandle);
             if (interrupted) Thread.currentThread().interrupt();
@@ -281,13 +333,8 @@ public final class LegacyWindowsTerminal implements Terminal {
             if (event == null) continue;
 
             if (event[0] == WinConsoleNative.WINDOW_BUFFER_SIZE_EVENT) {
-                Consumer<Size> h = resizeHandler;
-                if (h != null) {
-                    try {
-                        h.accept(size());
-                    } catch (IOException ignore) {
-                    }
-                }
+                resizeCount++;
+                enqueue(RESIZED);
                 continue;
             }
             if (event[0] != WinConsoleNative.KEY_EVENT) continue;

@@ -20,9 +20,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.charset.UnsupportedCharsetException;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.Consumer;
 import org.codejive.miniterm.Terminal;
+import sun.misc.Signal;
 
 /**
  * Unix terminal operations using Panama FFI.
@@ -62,6 +61,15 @@ public final class FfmUnixTerminal implements Terminal {
     // Size of the reusable write buffer
     private static final int WRITE_BUFFER_SIZE = 8192;
 
+    private static final Size UNKNOWN = new Size(0, 0);
+
+    // While waiting for input, wake up this often to check for a resize.
+    private static final int RESIZE_CHECK_MS = 100;
+
+    // SIGWINCH is handled once per JVM, by a Java thread the JVM starts for the signal.
+    private static volatile int winchCount;
+    private static final boolean WINCH_INSTALLED = installSigwinch();
+
     private final Arena arena;
     private final MemorySegment savedTermios;
     private final MemorySegment currentTermios;
@@ -75,12 +83,10 @@ public final class FfmUnixTerminal implements Terminal {
     private final Charset charset;
 
     private boolean rawModeEnabled;
-    private int peekedChar = -2;
-    private final ReentrantLock resizeLock = new ReentrantLock();
-    private Consumer<Size> resizeHandler;
-    private boolean resizePending;
-    private MemorySegment previousSigaction; // Previous sigaction struct (for restoration)
-    private Arena signalArena;
+    private int peeked = -2;
+    private Size lastSize;
+    private Size reportedSize;
+    private int seenWinch = winchCount;
 
     /**
      * Creates a new Unix terminal instance.
@@ -245,63 +251,82 @@ public final class FfmUnixTerminal implements Terminal {
         rawModeEnabled = false;
     }
 
-    /**
-     * Gets the current terminal size.
-     *
-     * @return the terminal size
-     * @throws IOException if the size cannot be determined
-     */
-    public Size size() throws IOException {
-        int ioctlResult = LibC.ioctl(ttyFd, LibC.TIOCGWINSZ, winsize);
-        if (ioctlResult == 0) {
+    @Override
+    public synchronized Size size() {
+        var s = currentSize();
+        if (reportedSize == null) reportedSize = s;
+        return s;
+    }
+
+    /** Returns the size from the tty, or the last known size if it cannot be read. */
+    private Size currentSize() { // callers hold the lock
+        if (arena.scope().isAlive() && LibC.ioctl(ttyFd, LibC.TIOCGWINSZ, winsize) == 0) {
             var cols = Short.toUnsignedInt((short) WS_COL.get(winsize, 0L));
             var rows = Short.toUnsignedInt((short) WS_ROW.get(winsize, 0L));
             if (cols > 0 && rows > 0) {
-                return new Size(cols, rows);
+                lastSize = new Size(cols, rows);
             }
         }
-        throw new RuntimeException(
-                "Failed to get terminal size (errno=" + LibC.getLastErrno() + ")");
+        return lastSize != null ? lastSize : UNKNOWN;
     }
 
-    /**
-     * Reads a single byte of input from the terminal with timeout.
-     *
-     * <p>This method also checks for and dispatches pending resize events, ensuring resize handlers
-     * are called from the main event loop context rather than from signal handler context.
-     *
-     * @param timeoutMs timeout in milliseconds (-1 for infinite, 0 for non-blocking)
-     * @return the byte read (0–255), -1 for EOF, or -2 for timeout
-     * @throws IOException if reading fails
-     */
+    /** Returns true once for each resize to a size not reported before. */
+    private boolean resized() {
+        int count = winchCount;
+        if (count == seenWinch) return false;
+        seenWinch = count;
+        synchronized (this) {
+            var s = currentSize();
+            if (s.equals(reportedSize)) return false;
+            reportedSize = s;
+            return true;
+        }
+    }
+
+    @Override
     public int read(int timeoutMs) throws IOException {
-        // Check for pending resize events (set by signal handler)
-        checkResizePending();
+        return next(timeoutMs, true);
+    }
 
-        // Return peeked byte if available
-        if (peekedChar != -2) {
-            var c = peekedChar;
-            peekedChar = -2;
-            return c;
+    @Override
+    public int peek(int timeoutMs) throws IOException {
+        return next(timeoutMs, false);
+    }
+
+    private int next(int timeoutMs, boolean consume) throws IOException {
+        if (!arena.scope().isAlive()) return -1;
+        int b = peeked;
+        if (b == -2) {
+            b = take(timeoutMs);
+            if (!consume) peeked = b;
+        } else if (consume) {
+            peeked = -2;
         }
-
-        return readInternal(timeoutMs);
+        return b;
     }
 
     /**
-     * Peeks at the next byte of input without consuming it.
-     *
-     * @param timeoutMs timeout in milliseconds
-     * @return the byte peeked (0–255), -1 for EOF, or -2 for timeout
-     * @throws IOException if reading fails
+     * Reads the next byte; reports a resize only when no input is waiting. While waiting, it wakes
+     * up every {@link #RESIZE_CHECK_MS} to check for a resize, because the signal may be delivered
+     * to another thread and then doesn't interrupt the wait.
      */
-    public int peek(int timeoutMs) throws IOException {
-        if (peekedChar != -2) {
-            return peekedChar;
+    private int take(int timeoutMs) throws IOException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        int wait = 0; // first check for input that is already waiting
+        while (true) {
+            int b = readInternal(wait);
+            if (b != -2) return b;
+            if (resized()) return RESIZED;
+            if (timeoutMs < 0) {
+                wait = WINCH_INSTALLED ? RESIZE_CHECK_MS : -1;
+            } else {
+                long left = deadline - System.nanoTime();
+                if (left <= 0) return -2;
+                // Round up so the wait cannot expire early when less than a millisecond remains.
+                wait = (int) TimeUnit.NANOSECONDS.toMillis(left + 999_999);
+                if (WINCH_INSTALLED) wait = Math.min(wait, RESIZE_CHECK_MS);
+            }
         }
-
-        peekedChar = readInternal(timeoutMs);
-        return peekedChar;
     }
 
     /**
@@ -380,94 +405,6 @@ public final class FfmUnixTerminal implements Terminal {
         return rawModeEnabled;
     }
 
-    /**
-     * Registers a handler to be called when the terminal is resized.
-     *
-     * <p>On Unix systems, this installs a SIGWINCH signal handler using Panama FFI. The signal
-     * handler sets a flag which is checked from the main event loop (via {@link #read(int)}),
-     * ensuring the handler is called from a safe context.
-     *
-     * <p>Only one handler can be registered at a time; subsequent calls will replace the previous
-     * handler.
-     *
-     * @param handler the handler to call on resize, or null to remove
-     */
-    public void onResize(Consumer<Size> handler) {
-        resizeLock.lock();
-        try {
-            this.resizeHandler = handler;
-            if (handler != null && signalArena == null) {
-                // Create a dedicated arena for the signal handler that lives as long as needed
-                signalArena = Arena.ofShared();
-
-                // Create the upcall stub for our signal handler
-                // IMPORTANT: We only set a flag here, NOT call the handler directly.
-                // Calling complex code from signal context can cause crashes.
-                var signalHandlerStub =
-                        LibC.createSignalHandler(
-                                signalArena,
-                                signum -> {
-                                    resizeLock.lock();
-                                    try {
-                                        resizePending = true;
-                                    } finally {
-                                        resizeLock.unlock();
-                                    }
-                                });
-
-                // Use sigaction() instead of signal() for better reliability on macOS
-                // Allocate sigaction structs
-                MemorySegment newSigaction = LibC.allocateSigaction(signalArena);
-                MemorySegment oldSigaction = LibC.allocateSigaction(signalArena);
-
-                // Set up new sigaction: handler pointer, NULL trampoline, empty mask, SA_RESTART
-                // flag
-                LibC.setSigactionHandler(newSigaction, signalHandlerStub);
-                LibC.setSigactionTramp(
-                        newSigaction, MemorySegment.NULL); // NULL for simple handlers
-                LibC.setSigactionMask(newSigaction, 0);
-                LibC.setSigactionFlags(newSigaction, LibC.SA_RESTART);
-
-                // Install the signal handler and save the previous one
-                int sigactionResult = LibC.sigaction(LibC.SIGWINCH, newSigaction, oldSigaction);
-
-                if (sigactionResult != 0) {
-                    throw new RuntimeException(
-                            "Failed to install signal handler for Unix terminal (errno="
-                                    + LibC.getLastErrno()
-                                    + ")");
-                }
-
-                // Save the old sigaction for restoration on close
-                previousSigaction = oldSigaction;
-            }
-        } finally {
-            resizeLock.unlock();
-        }
-    }
-
-    /**
-     * Checks if a resize event is pending and dispatches it.
-     *
-     * <p>This should be called from the main event loop, not from signal context.
-     */
-    private void checkResizePending() throws IOException {
-        Consumer<Size> handler = null;
-        resizeLock.lock();
-        try {
-            if (resizePending) {
-                resizePending = false;
-                handler = resizeHandler;
-            }
-        } finally {
-            resizeLock.unlock();
-        }
-        // Call handler outside of lock to avoid deadlock
-        if (handler != null) {
-            handler.accept(size());
-        }
-    }
-
     @Override
     public synchronized void close() throws IOException {
         if (!arena.scope().isAlive()) {
@@ -478,19 +415,6 @@ public final class FfmUnixTerminal implements Terminal {
                 disableRawMode();
             }
         } finally {
-            // Restore previous SIGWINCH handler using sigaction
-            if (previousSigaction != null) {
-                LibC.sigaction(LibC.SIGWINCH, previousSigaction, MemorySegment.NULL);
-                previousSigaction = null;
-            }
-            resizeHandler = null;
-
-            // Close the signal arena (this invalidates the upcall stub)
-            if (signalArena != null) {
-                signalArena.close();
-                signalArena = null;
-            }
-
             arena.close();
             LibC.close(ttyFd);
         }
@@ -513,9 +437,8 @@ public final class FfmUnixTerminal implements Terminal {
             if (result >= 0) {
                 break;
             }
-            // Check if interrupted by signal - if so, check for pending resize and retry
+            // Interrupted by a signal: retry
             if (LibC.getLastErrno() == LibC.EINTR) {
-                checkResizePending();
                 continue;
             }
             throw new RuntimeException("poll() failed (errno=" + LibC.getLastErrno() + ")");
@@ -563,7 +486,6 @@ public final class FfmUnixTerminal implements Terminal {
                 throw new IOException("select() failed (errno=" + LibC.getLastErrno() + ")");
             }
 
-            checkResizePending();
             if (timeoutMs >= 0) {
                 long remainingNanos = deadline - System.nanoTime();
                 if (remainingNanos <= 0) {
@@ -572,6 +494,15 @@ public final class FfmUnixTerminal implements Terminal {
                 // Round up so the retry cannot expire early when less than a millisecond remains.
                 remainingMs = (int) TimeUnit.NANOSECONDS.toMillis(remainingNanos + 999_999);
             }
+        }
+    }
+
+    private static boolean installSigwinch() {
+        try {
+            Signal.handle(new Signal("WINCH"), signal -> winchCount++);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false; // No resize notifications
         }
     }
 
@@ -658,9 +589,6 @@ final class LibC {
     /** Poll event: hang up on the file descriptor. */
     static final short POLLHUP = 0x0010;
 
-    /** Signal number for terminal window size change. */
-    static final int SIGWINCH = PlatformConstants.SIGWINCH;
-
     private static final Linker LINKER = Linker.nativeLinker();
     private static final SymbolLookup LIBC =
             SymbolLookup.loaderLookup().or(Linker.nativeLinker().defaultLookup());
@@ -688,10 +616,6 @@ final class LibC {
                                     (ValueLayout.OfByte)
                                             Linker.nativeLinker().canonicalLayouts().get("char")));
 
-    // Function descriptor for signal handlers: void handler(int signum)
-    // Use canonical C_INT layout (same as jextract) for proper platform-specific handling
-    private static final FunctionDescriptor SIGNAL_HANDLER_DESC = FunctionDescriptor.ofVoid(C_INT);
-
     // Method handles for libc functions
     private static final MethodHandle TCGETATTR;
     private static final MethodHandle TCSETATTR;
@@ -704,13 +628,9 @@ final class LibC {
     private static final int DARWIN_FD_SETSIZE = 1024;
     private static final MethodHandle OPEN;
     private static final MethodHandle CLOSE;
-    private static final MethodHandle SIGACTION;
 
     /** Errno value indicating an interrupted system call. */
     static final int EINTR = 4;
-
-    /** Sigaction flag: restart interrupted system calls. */
-    static final int SA_RESTART = 2;
 
     static {
         try {
@@ -809,13 +729,6 @@ final class LibC {
                     LINKER.downcallHandle(
                             LIBC.find("close").orElseThrow(),
                             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
-
-            // sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
-            // Returns 0 on success, -1 on error
-            SIGACTION =
-                    LINKER.downcallHandle(
-                            LIBC.find("sigaction").orElseThrow(),
-                            FunctionDescriptor.of(C_INT, C_INT, C_POINTER, C_POINTER));
         } catch (Exception e) {
             throw new ExceptionInInitializerError(e);
         }
@@ -917,61 +830,6 @@ final class LibC {
         }
     }
 
-    static int sigaction(int signum, MemorySegment act, MemorySegment oldact) {
-        try {
-            return (int) SIGACTION.invokeExact(signum, act, oldact);
-        } catch (Throwable t) {
-            throw new RuntimeException("sigaction failed", t);
-        }
-    }
-
-    static MemorySegment allocateSigaction(Arena arena) {
-        return arena.allocate(SIGACTION_LAYOUT);
-    }
-
-    static void setSigactionHandler(MemorySegment sigactionStruct, MemorySegment handler) {
-        SIGACTION_HANDLER.set(sigactionStruct, 0L, handler);
-    }
-
-    static void setSigactionFlags(MemorySegment sigactionStruct, int flags) {
-        if (PlatformConstants.isMacOS()) {
-            SIGACTION_FLAGS.set(sigactionStruct, 0L, flags);
-        } else {
-            // On Linux, sa_flags is a long
-            SIGACTION_FLAGS.set(sigactionStruct, 0L, (long) flags);
-        }
-    }
-
-    static void setSigactionTramp(MemorySegment sigactionStruct, MemorySegment tramp) {
-        if (SIGACTION_TRAMP != null) {
-            SIGACTION_TRAMP.set(sigactionStruct, 0L, tramp);
-        }
-        // On Linux, there's no trampoline field - do nothing
-    }
-
-    static void setSigactionMask(MemorySegment sigactionStruct, int mask) {
-        if (SIGACTION_MASK_MACOS != null) {
-            SIGACTION_MASK_MACOS.set(sigactionStruct, 0L, mask);
-        }
-        // On Linux, sa_mask is a 128-byte sigset_t - leave it zeroed (empty mask)
-    }
-
-    static MemorySegment createSignalHandler(Arena arena, java.util.function.IntConsumer handler) {
-        try {
-            // Create unbound MethodHandle first (like jextract does)
-            MethodHandle unboundHandle =
-                    java.lang.invoke.MethodHandles.lookup()
-                            .findVirtual(
-                                    java.util.function.IntConsumer.class,
-                                    "accept",
-                                    SIGNAL_HANDLER_DESC.toMethodType());
-            // Bind handler when creating upcall stub (matches jextract pattern)
-            return LINKER.upcallStub(unboundHandle.bindTo(handler), SIGNAL_HANDLER_DESC, arena);
-        } catch (NoSuchMethodException | IllegalAccessException e) {
-            throw new RuntimeException("Failed to create signal handler", e);
-        }
-    }
-
     /** Layout for the termios structure. */
     static final MemoryLayout TERMIOS_LAYOUT = PlatformConstants.TERMIOS_LAYOUT;
 
@@ -993,47 +851,6 @@ final class LibC {
     // Darwin timeval uses a long time_t and a 32-bit suseconds_t on both supported architectures.
     static final MemoryLayout TIMEVAL_LAYOUT =
             MemoryLayout.structLayout(C_LONG, C_INT, MemoryLayout.paddingLayout(4));
-
-    private static final MemoryLayout SIGACTION_U_LAYOUT_MACOS =
-            MemoryLayout.unionLayout(
-                    C_POINTER.withName("__sa_handler"), C_POINTER.withName("__sa_sigaction"));
-
-    static final MemoryLayout SIGACTION_LAYOUT =
-            PlatformConstants.isMacOS()
-                    ? MemoryLayout.structLayout(
-                            SIGACTION_U_LAYOUT_MACOS.withName("__sigaction_u"),
-                            C_POINTER.withName("sa_tramp"),
-                            C_INT.withName("sa_mask"),
-                            C_INT.withName("sa_flags"))
-                    : MemoryLayout.structLayout(
-                            C_POINTER.withName("sa_handler"),
-                            ValueLayout.JAVA_LONG.withName("sa_flags"),
-                            C_POINTER.withName("sa_restorer"),
-                            MemoryLayout.sequenceLayout(128, ValueLayout.JAVA_BYTE)
-                                    .withName("sa_mask"));
-
-    private static final VarHandle SIGACTION_HANDLER =
-            PlatformConstants.isMacOS()
-                    ? SIGACTION_LAYOUT.varHandle(
-                            MemoryLayout.PathElement.groupElement("__sigaction_u"),
-                            MemoryLayout.PathElement.groupElement("__sa_handler"))
-                    : SIGACTION_LAYOUT.varHandle(
-                            MemoryLayout.PathElement.groupElement("sa_handler"));
-
-    private static final VarHandle SIGACTION_FLAGS =
-            PlatformConstants.isMacOS()
-                    ? SIGACTION_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("sa_flags"))
-                    : SIGACTION_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("sa_flags"));
-
-    private static final VarHandle SIGACTION_TRAMP =
-            PlatformConstants.isMacOS()
-                    ? SIGACTION_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("sa_tramp"))
-                    : null;
-
-    private static final VarHandle SIGACTION_MASK_MACOS =
-            PlatformConstants.isMacOS()
-                    ? SIGACTION_LAYOUT.varHandle(MemoryLayout.PathElement.groupElement("sa_mask"))
-                    : null;
 
     static MemorySegment allocateTermios(Arena arena) {
         return arena.allocate(TERMIOS_LAYOUT);
@@ -1121,9 +938,6 @@ final class PlatformConstants {
 
     /** Control character index for timeout in deciseconds for non-canonical read. */
     static final int VTIME = IS_MACOS ? 17 : 5;
-
-    /** Signal number for terminal window size change. */
-    static final int SIGWINCH = 28;
 
     /**
      * Termios structure layout.

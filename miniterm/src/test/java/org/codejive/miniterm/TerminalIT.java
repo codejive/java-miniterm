@@ -7,6 +7,7 @@ package org.codejive.miniterm;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.abort;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -14,6 +15,9 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -60,6 +64,47 @@ class TerminalIT {
         }
     }
 
+    @Test
+    void sizeNeverThrowsAndIsStable() throws IOException {
+        try (Terminal terminal = Terminal.create()) {
+            Terminal.Size size = terminal.size();
+            assertThat(size.width).isNotNegative();
+            assertThat(size.height).isNotNegative();
+            assertThat(terminal.size()).isEqualTo(size);
+        }
+    }
+
+    @Test
+    void unixResizeIsReportedOnceAndUpdatesSize() throws Exception {
+        assumeFalse(OS.WINDOWS.isCurrentOs(), "Unix terminal settings only");
+        File tty = new File("/dev/tty");
+        try (FileInputStream ignored = new FileInputStream(tty)) {
+            // Opening the device confirms that this process has a controlling terminal.
+        } catch (IOException e) {
+            abort("Cannot open /dev/tty: " + e.getMessage());
+        }
+
+        String[] saved = stty(tty, "size").trim().split("\\s+");
+        int rows = Integer.parseInt(saved[0]);
+        int cols = Integer.parseInt(saved[1]);
+        assumeTrue(rows > 0 && cols > 0, "The terminal reports no size");
+        try (Terminal terminal = Terminal.create()) {
+            assertThat(terminal.size()).isEqualTo(new Terminal.Size(cols, rows));
+
+            // The kernel sends SIGWINCH to the terminal's foreground process group.
+            stty(tty, "rows", String.valueOf(rows + 1), "cols", String.valueOf(cols + 1));
+            int result = terminal.read(2000);
+            if (result == -2) {
+                abort("The test JVM received no SIGWINCH (not in the foreground process group?)");
+            }
+            assertThat(result).isEqualTo(Terminal.RESIZED);
+            assertThat(terminal.size()).isEqualTo(new Terminal.Size(cols + 1, rows + 1));
+            assertThat(terminal.read(200)).as("resize is reported once").isEqualTo(-2);
+        } finally {
+            stty(tty, "rows", String.valueOf(rows), "cols", String.valueOf(cols));
+        }
+    }
+
     /**
      * Clears PENDIN from a macOS {@code stty -g} string. The kernel sets this status flag itself
      * when canonical mode is turned back on, so restored settings can differ only by this bit.
@@ -76,12 +121,14 @@ class TerminalIT {
                 + settings.substring(m.end(2));
     }
 
-    private static String stty(File tty, String option) throws IOException, InterruptedException {
+    private static String stty(File tty, String... options)
+            throws IOException, InterruptedException {
+        List<String> command = new ArrayList<>();
+        command.add("stty");
+        command.addAll(Arrays.asList(options));
+        String option = String.join(" ", options);
         Process process =
-                new ProcessBuilder("stty", option)
-                        .redirectInput(tty)
-                        .redirectErrorStream(true)
-                        .start();
+                new ProcessBuilder(command).redirectInput(tty).redirectErrorStream(true).start();
         try (BufferedReader reader =
                 new BufferedReader(
                         new InputStreamReader(
