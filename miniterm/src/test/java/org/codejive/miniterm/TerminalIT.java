@@ -14,11 +14,16 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.OS;
 
 class TerminalIT {
+
+    /** macOS {@code c_lflag} bit: retype pending input at the next read. */
+    private static final long MACOS_PENDIN = 0x20000000L;
 
     @Test
     void terminalCanBeCreatedAndClosed() throws IOException {
@@ -51,8 +56,24 @@ class TerminalIT {
                     .doesNotContain("-opost");
 
             terminal.disableRawMode();
-            assertThat(stty(tty, "-g")).isEqualTo(saved);
+            assertThat(withoutPendin(stty(tty, "-g"))).isEqualTo(withoutPendin(saved));
         }
+    }
+
+    /**
+     * Clears PENDIN from a macOS {@code stty -g} string. The kernel sets this status flag itself
+     * when canonical mode is turned back on, so restored settings can differ only by this bit.
+     * Linux's {@code stty -g} format has no {@code lflag=} field and is returned unchanged.
+     */
+    private static String withoutPendin(String settings) {
+        Matcher m = Pattern.compile("(:lflag=)([0-9a-f]+)").matcher(settings);
+        if (!m.find()) {
+            return settings;
+        }
+        long lflag = Long.parseLong(m.group(2), 16) & ~MACOS_PENDIN;
+        return settings.substring(0, m.start(2))
+                + Long.toHexString(lflag)
+                + settings.substring(m.end(2));
     }
 
     private static String stty(File tty, String option) throws IOException, InterruptedException {
