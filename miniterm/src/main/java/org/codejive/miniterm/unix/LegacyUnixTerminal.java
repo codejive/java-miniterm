@@ -83,7 +83,10 @@ public final class LegacyUnixTerminal implements Terminal {
         if (closing) throw new IOException("Unix terminal is closed");
         if (rawModeEnabled) return;
         savedSettings = stty("-g").trim();
-        stty("-icanon", "-echo", "min", "1", "time", "0");
+        // VMIN=1 keeps the input pump blocked until a byte arrives, avoiding a false EOF.
+        stty(
+                "-brkint", "-icrnl", "-inpck", "-istrip", "-ixon", "cs8", "-echo", "-icanon",
+                "-iexten", "-isig", "min", "1", "time", "0");
         rawModeEnabled = true;
     }
 
