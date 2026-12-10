@@ -146,7 +146,7 @@ public class FunShootingGallery {
 
                     // terminal.read(50) returns -2 on timeout and -1 on EOF.
                     // AnsiReader maps -2 (timeout) → "" and -1 (EOF) → null.
-                    AnsiReader reader = new AnsiReader(() -> terminal.read(50));
+                    AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(50));
                     String token;
                     while ((token = reader.read()) != null) {
                         long now = System.currentTimeMillis();

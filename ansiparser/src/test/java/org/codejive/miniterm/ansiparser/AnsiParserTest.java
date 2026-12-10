@@ -30,6 +30,11 @@ class AnsiParserTest {
         assertThat(AnsiParser.parse(supply(-2))).isEmpty();
     }
 
+    @Test
+    void supplementaryCodePointIsAppendedAsSurrogatePair() throws IOException {
+        assertThat(AnsiParser.parse(supply(0x1F600))).isEqualTo("😀");
+    }
+
     // ── two-character ESC sequences ───────────────────────────────────────────
 
     @Test

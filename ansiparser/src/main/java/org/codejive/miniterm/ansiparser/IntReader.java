@@ -10,7 +10,7 @@ import java.io.IOException;
  * making it suitable for use with sources like terminal readers:
  *
  * <pre>{@code
- * new AnsiReader(() -> terminal.read(1000))
+ * AnsiReader.forUtf8(() -> terminal.read(1000))
  * }</pre>
  *
  * <p>Any {@link java.util.function.IntSupplier} is compatible via method reference:

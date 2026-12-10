@@ -33,7 +33,6 @@ typedef struct { short Left; short Top; short Right; short Bottom; } SMALL_RECT;
 typedef struct { COORD dwSize; COORD dwCursorPosition; unsigned short wAttributes; SMALL_RECT srWindow; COORD dwMaximumWindowSize; } CONSOLE_SCREEN_BUFFER_INFO;
 BOOL GetConsoleMode(HANDLE h, DWORD* m) { return FALSE; }
 BOOL SetConsoleMode(HANDLE h, DWORD m) { return FALSE; }
-unsigned int GetConsoleOutputCP(void) { return 65001; }
 BOOL GetConsoleScreenBufferInfo(HANDLE h, CONSOLE_SCREEN_BUFFER_INFO* i) { return FALSE; }
 BOOL ReadConsoleInputW(HANDLE h, INPUT_RECORD* r, DWORD n, DWORD* read) { return FALSE; }
 BOOL WriteConsoleW(HANDLE h, const void* b, DWORD n, DWORD* w, void* r) { return FALSE; }
@@ -90,16 +89,6 @@ JNIEXPORT jboolean JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_s
     return SetConsoleMode((HANDLE)(intptr_t)handle, (DWORD)mode) ? JNI_TRUE : JNI_FALSE;
 #else
     return JNI_FALSE;
-#endif
-}
-
-JNIEXPORT jint JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_getConsoleOutputCP
-  (JNIEnv *env, jclass cls)
-{
-#ifdef _WIN32
-    return (jint)GetConsoleOutputCP();
-#else
-    return 65001;
 #endif
 }
 
@@ -182,27 +171,6 @@ JNIEXPORT jboolean JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_w
     }
     (*env)->ReleaseCharArrayElements(env, buffer, chars, JNI_ABORT);
     return offset == (DWORD)length ? JNI_TRUE : JNI_FALSE;
-#else
-    return JNI_FALSE;
-#endif
-}
-
-JNIEXPORT jboolean JNICALL Java_org_codejive_miniterm_windows_WinConsoleNative_writeConsoleBytes
-  (JNIEnv *env, jclass cls, jlong handle, jbyteArray buffer, jint offset, jint length)
-{
-#ifdef _WIN32
-    jbyte *bytes = (*env)->GetByteArrayElements(env, buffer, NULL);
-    if (bytes == NULL) return JNI_FALSE;
-    DWORD total = 0;
-    while (total < (DWORD)length) {
-        DWORD written;
-        if (!WriteFile((HANDLE)(intptr_t)handle, bytes + offset + total,
-                       (DWORD)length - total, &written, NULL) || written == 0)
-            break;
-        total += written;
-    }
-    (*env)->ReleaseByteArrayElements(env, buffer, bytes, JNI_ABORT);
-    return total == (DWORD)length ? JNI_TRUE : JNI_FALSE;
 #else
     return JNI_FALSE;
 #endif

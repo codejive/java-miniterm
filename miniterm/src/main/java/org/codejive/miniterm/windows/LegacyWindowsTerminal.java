@@ -5,6 +5,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -35,7 +36,6 @@ public final class LegacyWindowsTerminal implements Terminal {
 
     private final long inputHandle;
     private final long outputHandle;
-    private final Charset charset;
     private final LinkedBlockingQueue<Integer> inputQueue = new LinkedBlockingQueue<Integer>();
     private final Object inputLock = new Object();
 
@@ -45,7 +45,10 @@ public final class LegacyWindowsTerminal implements Terminal {
     private boolean readingInput;
     private volatile boolean closing;
     private volatile Consumer<Size> resizeHandler;
-    private int peekedChar = -2;
+    private int peekedByte = -2;
+    private char pendingHighSurrogate;
+    private final byte[] pendingOutput = new byte[3];
+    private int pendingOutputLength;
 
     /**
      * Creates a new Windows terminal instance.
@@ -64,7 +67,6 @@ public final class LegacyWindowsTerminal implements Terminal {
                 throw new IllegalStateException("Failed to open Windows console output (CONOUT$)");
             }
             outputHandle = output;
-            charset = detectCharset();
             Thread pumpThread = new Thread(this::pump, "LegacyWindowsTerminalPump");
             pumpThread.setDaemon(true);
             pumpThread.start();
@@ -133,21 +135,21 @@ public final class LegacyWindowsTerminal implements Terminal {
     @Override
     public int read(int timeoutMs) throws IOException {
         if (closing) return -1;
-        if (peekedChar != -2) {
-            int c = peekedChar;
-            peekedChar = -2;
-            return c;
+        if (peekedByte != -2) {
+            int b = peekedByte;
+            peekedByte = -2;
+            return b;
         }
         try {
-            Integer c;
+            Integer b;
             if (timeoutMs < 0) {
-                c = inputQueue.take();
+                b = inputQueue.take();
             } else if (timeoutMs == 0) {
-                c = inputQueue.poll();
+                b = inputQueue.poll();
             } else {
-                c = inputQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
+                b = inputQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
             }
-            return c == null ? -2 : c;
+            return b == null ? -2 : b;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return -2;
@@ -156,10 +158,10 @@ public final class LegacyWindowsTerminal implements Terminal {
 
     @Override
     public int peek(int timeoutMs) throws IOException {
-        if (peekedChar != -2) return peekedChar;
-        int c = read(timeoutMs);
-        if (c >= 0) peekedChar = c;
-        return c;
+        if (peekedByte != -2) return peekedByte;
+        int b = read(timeoutMs);
+        if (b >= 0) peekedByte = b;
+        return b;
     }
 
     @Override
@@ -173,10 +175,35 @@ public final class LegacyWindowsTerminal implements Terminal {
         if (offset < 0 || length < 0 || offset > buffer.length - length) {
             throw new IndexOutOfBoundsException();
         }
-        if (length != 0
-                && !WinConsoleNative.writeConsoleBytes(outputHandle, buffer, offset, length)) {
-            throw new IOException("Failed to write to Windows console");
+        // The console API takes UTF-16, so decode the bytes as UTF-8. An incomplete sequence at
+        // the end is kept for the next call, so callers may split their output anywhere.
+        byte[] bytes = buffer;
+        int start = offset;
+        int end = offset + length;
+        if (pendingOutputLength > 0) {
+            bytes = new byte[pendingOutputLength + length];
+            System.arraycopy(pendingOutput, 0, bytes, 0, pendingOutputLength);
+            System.arraycopy(buffer, offset, bytes, pendingOutputLength, length);
+            start = 0;
+            end = bytes.length;
         }
+        int tail = incompleteUtf8Tail(bytes, start, end);
+        pendingOutputLength = tail;
+        System.arraycopy(bytes, end - tail, pendingOutput, 0, tail);
+        if (end - tail > start) {
+            write(new String(bytes, start, end - tail - start, StandardCharsets.UTF_8));
+        }
+    }
+
+    /** Returns how many bytes at the end of {@code b[start..end)} form an incomplete sequence. */
+    private static int incompleteUtf8Tail(byte[] b, int start, int end) {
+        for (int i = 1; i <= 3 && end - i >= start; i++) {
+            int c = b[end - i] & 0xFF;
+            if ((c & 0xC0) == 0x80) continue; // continuation byte, look further back
+            int needed = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            return needed > i ? i : 0;
+        }
+        return 0;
     }
 
     @Override
@@ -191,7 +218,7 @@ public final class LegacyWindowsTerminal implements Terminal {
 
     @Override
     public Charset charset() {
-        return charset;
+        return StandardCharsets.UTF_8;
     }
 
     @Override
@@ -277,13 +304,15 @@ public final class LegacyWindowsTerminal implements Terminal {
 
             if (unicodeChar > 0) {
                 boolean shiftPressed = (ctrlState & SHIFT_PRESSED) != 0;
-                if (unicodeChar == '\t' && shiftPressed) {
-                    enqueue('\033');
-                    enqueue('[');
-                    enqueue('Z');
-                } else {
-                    if (isAlt) enqueue('\033');
-                    enqueue(unicodeChar);
+                for (int k = 0; k < Math.max(1, repeatCount); k++) {
+                    if (unicodeChar == '\t' && shiftPressed) {
+                        enqueue('\033');
+                        enqueue('[');
+                        enqueue('Z');
+                    } else {
+                        if (isAlt && !Character.isLowSurrogate(unicodeChar)) enqueue('\033');
+                        enqueueChar(unicodeChar);
+                    }
                 }
             } else {
                 String seq = getEscapeSequence(vKeyCode);
@@ -299,9 +328,42 @@ public final class LegacyWindowsTerminal implements Terminal {
         }
     }
 
-    private void enqueue(char c) {
+    /** Queues a UTF-16 unit as UTF-8 bytes, pairing surrogates across key events. */
+    private void enqueueChar(char c) {
+        char high = pendingHighSurrogate;
+        pendingHighSurrogate = 0;
+        if (Character.isHighSurrogate(c)) {
+            if (high != 0) enqueueCodePoint(0xFFFD);
+            pendingHighSurrogate = c;
+        } else if (Character.isLowSurrogate(c)) {
+            enqueueCodePoint(high != 0 ? Character.toCodePoint(high, c) : 0xFFFD);
+        } else {
+            if (high != 0) enqueueCodePoint(0xFFFD);
+            enqueueCodePoint(c);
+        }
+    }
+
+    private void enqueueCodePoint(int cp) {
+        if (cp < 0x80) {
+            enqueue(cp);
+        } else if (cp < 0x800) {
+            enqueue(0xC0 | (cp >> 6));
+            enqueue(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            enqueue(0xE0 | (cp >> 12));
+            enqueue(0x80 | ((cp >> 6) & 0x3F));
+            enqueue(0x80 | (cp & 0x3F));
+        } else {
+            enqueue(0xF0 | (cp >> 18));
+            enqueue(0x80 | ((cp >> 12) & 0x3F));
+            enqueue(0x80 | ((cp >> 6) & 0x3F));
+            enqueue(0x80 | (cp & 0x3F));
+        }
+    }
+
+    private void enqueue(int b) {
         try {
-            inputQueue.put((int) c);
+            inputQueue.put(b);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -359,15 +421,6 @@ public final class LegacyWindowsTerminal implements Terminal {
                 return null;
         }
     }
-
-    private static Charset detectCharset() {
-        int codepage = WinConsoleNative.getConsoleOutputCP();
-        String msCharset = "ms" + codepage;
-        if (Charset.isSupported(msCharset)) return Charset.forName(msCharset);
-        String cpCharset = "cp" + codepage;
-        if (Charset.isSupported(cpCharset)) return Charset.forName(cpCharset);
-        return Charset.defaultCharset();
-    }
 }
 
 /**
@@ -388,8 +441,6 @@ final class WinConsoleNative {
 
     static native boolean setConsoleMode(long handle, int mode);
 
-    static native int getConsoleOutputCP();
-
     /** Returns {@code int[]{width, height}} or {@code null} on error. */
     static native int[] getConsoleSize(long handle);
 
@@ -409,8 +460,6 @@ final class WinConsoleNative {
     static native int[] readConsoleInputEvent(long handle);
 
     static native boolean writeConsole(long handle, char[] buffer, int length);
-
-    static native boolean writeConsoleBytes(long handle, byte[] buffer, int offset, int length);
 
     static {
         loadLibrary();

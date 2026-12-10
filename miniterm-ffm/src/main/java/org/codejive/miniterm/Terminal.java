@@ -66,25 +66,39 @@ public interface Terminal extends Appendable, AutoCloseable {
     }
 
     /**
-     * Reads a single character from the terminal with timeout.
+     * Reads a single byte of input from the terminal with timeout.
+     *
+     * <p>Input is returned as raw bytes, the same on every platform, so a character outside ASCII
+     * takes several reads. The bytes are encoded in {@link #charset()}: on Windows always UTF-8, on
+     * Unix the terminal's locale encoding (almost always UTF-8). Escape sequences, including
+     * responses to terminal queries, are plain ASCII. To read whole characters and escape sequences
+     * instead, use the {@code AnsiReader} of the {@code ansiparser} module (or its {@code
+     * CodepointReader} for characters only):
+     *
+     * <pre>{@code
+     * AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(100));
+     * }</pre>
      *
      * @param timeoutMs timeout in milliseconds (-1 for infinite, 0 for non-blocking)
-     * @return the character read, -1 for EOF, or -2 for timeout
+     * @return the byte read (0–255), -1 for EOF, or -2 for timeout
      * @throws IOException if reading fails
      */
     int read(int timeoutMs) throws IOException;
 
     /**
-     * Peeks at the next character without consuming it.
+     * Peeks at the next byte of input without consuming it.
      *
-     * @param timeoutMs timeout in milliseconds
-     * @return the character peeked, -1 for EOF, or -2 for timeout
+     * @param timeoutMs timeout in milliseconds (-1 for infinite, 0 for non-blocking)
+     * @return the byte peeked (0–255), -1 for EOF, or -2 for timeout
      * @throws IOException if reading fails
      */
     int peek(int timeoutMs) throws IOException;
 
     /**
      * Writes data to the terminal.
+     *
+     * <p>The bytes must be encoded in {@link #charset()}. A multi-byte character may be split
+     * across calls.
      *
      * @param data the data to write
      * @throws IOException if writing fails
@@ -132,6 +146,9 @@ public interface Terminal extends Appendable, AutoCloseable {
 
     /**
      * Returns the charset used for terminal I/O.
+     *
+     * <p>This is the encoding of the bytes returned by {@link #read(int)} and expected by {@link
+     * #write(byte[])}. On Windows it is always UTF-8. On Unix it is taken from the locale.
      *
      * @return the terminal charset
      */

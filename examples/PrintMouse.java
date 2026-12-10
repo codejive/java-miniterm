@@ -31,7 +31,7 @@ public class PrintMouse {
                 // Reserve the view lines and print the initial (empty) view
                 printView(terminal, null, pixelMode);
 
-                AnsiReader reader = new AnsiReader(() -> terminal.read(-1));
+                AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(-1));
                 String token;
                 while ((token = reader.read()) != null) {
                     if (token.isEmpty()) continue;

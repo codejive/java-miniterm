@@ -72,6 +72,26 @@ class AnsiReaderTest {
         assertThat(sb.toString()).isEqualTo("A\u001b[1AB");
     }
 
+    // ── forUtf8() ─────────────────────────────────────────────────────────────
+
+    @Test
+    void forUtf8DecodesCharactersAroundSequences() throws IOException {
+        // "é" (C3 A9), ESC [ A, "😀" (F0 9F 98 80)
+        AnsiReader reader =
+                AnsiReader.forUtf8(supply(0xC3, 0xA9, 0x1B, '[', 'A', 0xF0, 0x9F, 0x98, 0x80));
+        assertThat(reader.read()).isEqualTo("é");
+        assertThat(reader.read()).isEqualTo("\u001b[A");
+        assertThat(reader.read()).isEqualTo("😀");
+        assertThat(reader.read()).isNull();
+    }
+
+    @Test
+    void forUtf8CompletesCharacterAfterTimeout() throws IOException {
+        AnsiReader reader = AnsiReader.forUtf8(supply(0xC3, -2, 0xA9));
+        assertThat(reader.read()).isEmpty();
+        assertThat(reader.read()).isEqualTo("é");
+    }
+
     private static IntReader supply(int... chars) {
         AtomicInteger idx = new AtomicInteger();
         return () -> {

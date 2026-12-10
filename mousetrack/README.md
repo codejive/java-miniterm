@@ -71,7 +71,7 @@ try (Terminal terminal = Terminal.create()) {
     MouseTracking.enable(terminal, MouseTracking.Protocol.BUTTON_MOTION);
     MouseTracking.enableEncoding(terminal, MouseTracking.Encoding.SGR);
     try {
-        AnsiReader reader = new AnsiReader(() -> terminal.read(1000));
+        AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(1000));
         String token;
         while ((token = reader.read()) != null) {
             if (token.isEmpty()) continue; // timeout

@@ -38,6 +38,16 @@ public final class FfmWindowsTerminal implements Terminal {
     private boolean rawModeEnabled;
     private volatile Consumer<Size> resizeHandler;
 
+    // UTF-8 bytes of key input not yet returned by read()
+    private byte[] pendingInput = new byte[16];
+    private int pendingInputStart;
+    private int pendingInputEnd;
+    private char pendingHighSurrogate;
+
+    // Incomplete UTF-8 sequence at the end of the last write(byte[]) call
+    private final byte[] pendingOutput = new byte[3];
+    private int pendingOutputLength;
+
     /**
      * Creates a new Windows terminal instance.
      *
@@ -151,59 +161,116 @@ public final class FfmWindowsTerminal implements Terminal {
 
     @Override
     public int read(int timeoutMs) throws IOException {
-        if (Kernel32.getNumberOfConsoleInputEvents(inputHandle, intBuffer) == 0) {
-            throw new RuntimeException("Failed to get number of console input events");
-        }
-
-        if (intBuffer.get(ValueLayout.JAVA_INT, 0) == 0) {
-            if (timeoutMs == 0) {
-                return -2; // Non-blocking, no data
-            }
-            // Wait for input with timeout using WaitForSingleObject
-            var waitResult = Kernel32.waitForSingleObject(inputHandle, timeoutMs);
-            if (waitResult == Kernel32.WAIT_TIMEOUT) {
-                return -2; // Timeout, no data
-            }
-            if (waitResult == Kernel32.WAIT_FAILED) {
-                throw new RuntimeException(
-                        "WaitForSingleObject failed (error=" + Kernel32.getLastError() + ")");
-            }
-            // WAIT_OBJECT_0: input is available, proceed to read
-        }
-
-        if (Kernel32.readConsoleInput(inputHandle, inputRecord, 1, intBuffer) == 0) {
-            throw new RuntimeException("Failed to read console input");
-        }
-
-        if (intBuffer.get(ValueLayout.JAVA_INT, 0) == 0) {
-            return -2; // No data
-        }
-
-        var eventType = (short) Kernel32.IR_EVENT_TYPE.get(inputRecord, 0L);
-        if (eventType == Kernel32.KEY_EVENT) {
-            var keyDown = (int) Kernel32.IR_KEY_DOWN.get(inputRecord, 0L);
-            if (keyDown != 0) {
-                var ch = (short) Kernel32.IR_CHAR.get(inputRecord, 0L);
-                if (ch != 0) {
-                    return ch & 0xFFFF;
-                }
-            }
-        } else if (eventType == Kernel32.WINDOW_BUFFER_SIZE_EVENT) {
-            var handler = resizeHandler;
-            if (handler != null) {
-                handler.accept(size());
-            }
-        }
-
-        return -2; // No relevant data
+        int b = peek(timeoutMs);
+        if (b >= 0) pendingInputStart++;
+        return b;
     }
 
     @Override
     public int peek(int timeoutMs) throws IOException {
-        if (Kernel32.getNumberOfConsoleInputEvents(inputHandle, intBuffer) == 0) {
-            throw new RuntimeException("Failed to get number of console input events");
+        if (pendingInputStart == pendingInputEnd) {
+            fillInput(timeoutMs);
+            if (pendingInputStart == pendingInputEnd) return -2;
         }
-        return intBuffer.get(ValueLayout.JAVA_INT, 0) > 0 ? 0 : -2;
+        return pendingInput[pendingInputStart] & 0xFF;
+    }
+
+    /**
+     * Reads console events until a key event yields input bytes or the timeout expires. Key
+     * characters arrive as UTF-16 units and are queued as UTF-8 bytes.
+     */
+    private void fillInput(int timeoutMs) throws IOException {
+        pendingInputStart = 0;
+        pendingInputEnd = 0;
+        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        while (pendingInputEnd == 0) {
+            if (Kernel32.getNumberOfConsoleInputEvents(inputHandle, intBuffer) == 0) {
+                throw new RuntimeException("Failed to get number of console input events");
+            }
+            if (intBuffer.get(ValueLayout.JAVA_INT, 0) == 0) {
+                int waitMs = timeoutMs;
+                if (timeoutMs > 0) {
+                    waitMs = (int) Math.max(0, (deadline - System.nanoTime()) / 1_000_000L);
+                }
+                if (waitMs == 0) {
+                    return; // Non-blocking or timed out, no data
+                }
+                // A negative timeout is INFINITE (0xFFFFFFFF) for WaitForSingleObject
+                var waitResult = Kernel32.waitForSingleObject(inputHandle, waitMs);
+                if (waitResult == Kernel32.WAIT_TIMEOUT) {
+                    return;
+                }
+                if (waitResult == Kernel32.WAIT_FAILED) {
+                    throw new RuntimeException(
+                            "WaitForSingleObject failed (error=" + Kernel32.getLastError() + ")");
+                }
+                // WAIT_OBJECT_0: input is available, proceed to read
+            }
+
+            if (Kernel32.readConsoleInput(inputHandle, inputRecord, 1, intBuffer) == 0) {
+                throw new RuntimeException("Failed to read console input");
+            }
+            if (intBuffer.get(ValueLayout.JAVA_INT, 0) == 0) {
+                continue;
+            }
+
+            var eventType = (short) Kernel32.IR_EVENT_TYPE.get(inputRecord, 0L);
+            if (eventType == Kernel32.KEY_EVENT) {
+                var keyDown = (int) Kernel32.IR_KEY_DOWN.get(inputRecord, 0L);
+                var ch = (char) (short) Kernel32.IR_CHAR.get(inputRecord, 0L);
+                if (keyDown != 0 && ch != 0) {
+                    var repeat =
+                            Math.max(
+                                    1,
+                                    (short) Kernel32.IR_REPEAT_COUNT.get(inputRecord, 0L) & 0xFFFF);
+                    if (pendingInput.length < repeat * 6) {
+                        pendingInput = new byte[repeat * 6];
+                    }
+                    for (var k = 0; k < repeat; k++) {
+                        queueChar(ch);
+                    }
+                }
+            } else if (eventType == Kernel32.WINDOW_BUFFER_SIZE_EVENT) {
+                var handler = resizeHandler;
+                if (handler != null) {
+                    handler.accept(size());
+                }
+            }
+        }
+    }
+
+    /** Queues a UTF-16 unit as UTF-8 bytes, pairing surrogates across key events. */
+    private void queueChar(char c) {
+        var high = pendingHighSurrogate;
+        pendingHighSurrogate = 0;
+        if (Character.isHighSurrogate(c)) {
+            if (high != 0) queueCodePoint(0xFFFD);
+            pendingHighSurrogate = c;
+        } else if (Character.isLowSurrogate(c)) {
+            queueCodePoint(high != 0 ? Character.toCodePoint(high, c) : 0xFFFD);
+        } else {
+            if (high != 0) queueCodePoint(0xFFFD);
+            queueCodePoint(c);
+        }
+    }
+
+    private void queueCodePoint(int cp) {
+        var b = pendingInput;
+        if (cp < 0x80) {
+            b[pendingInputEnd++] = (byte) cp;
+        } else if (cp < 0x800) {
+            b[pendingInputEnd++] = (byte) (0xC0 | (cp >> 6));
+            b[pendingInputEnd++] = (byte) (0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            b[pendingInputEnd++] = (byte) (0xE0 | (cp >> 12));
+            b[pendingInputEnd++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
+            b[pendingInputEnd++] = (byte) (0x80 | (cp & 0x3F));
+        } else {
+            b[pendingInputEnd++] = (byte) (0xF0 | (cp >> 18));
+            b[pendingInputEnd++] = (byte) (0x80 | ((cp >> 12) & 0x3F));
+            b[pendingInputEnd++] = (byte) (0x80 | ((cp >> 6) & 0x3F));
+            b[pendingInputEnd++] = (byte) (0x80 | (cp & 0x3F));
+        }
     }
 
     @Override
@@ -212,12 +279,36 @@ public final class FfmWindowsTerminal implements Terminal {
     }
 
     @Override
-    public void write(byte[] buffer, int offset, int length) throws IOException {
-        if (length == 0) {
-            return;
+    public synchronized void write(byte[] buffer, int offset, int length) throws IOException {
+        // The console API takes UTF-16, so decode the bytes as UTF-8. An incomplete sequence at
+        // the end is kept for the next call, so callers may split their output anywhere.
+        var bytes = buffer;
+        var start = offset;
+        var end = offset + length;
+        if (pendingOutputLength > 0) {
+            bytes = new byte[pendingOutputLength + length];
+            System.arraycopy(pendingOutput, 0, bytes, 0, pendingOutputLength);
+            System.arraycopy(buffer, offset, bytes, pendingOutputLength, length);
+            start = 0;
+            end = bytes.length;
         }
-        // Windows Console API uses UTF-16, so we need to convert from bytes
-        write(new String(buffer, offset, length, StandardCharsets.UTF_8));
+        var tail = incompleteUtf8Tail(bytes, start, end);
+        pendingOutputLength = tail;
+        System.arraycopy(bytes, end - tail, pendingOutput, 0, tail);
+        if (end - tail > start) {
+            write(new String(bytes, start, end - tail - start, StandardCharsets.UTF_8));
+        }
+    }
+
+    /** Returns how many bytes at the end of {@code b[start..end)} form an incomplete sequence. */
+    private static int incompleteUtf8Tail(byte[] b, int start, int end) {
+        for (var i = 1; i <= 3 && end - i >= start; i++) {
+            var c = b[end - i] & 0xFF;
+            if ((c & 0xC0) == 0x80) continue; // continuation byte, look further back
+            var needed = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            return needed > i ? i : 0;
+        }
+        return 0;
     }
 
     @Override
@@ -580,6 +671,11 @@ final class Kernel32 { // --- Static FFI wrappers ---
             INPUT_RECORD_LAYOUT.varHandle(
                     MemoryLayout.PathElement.groupElement("Event"),
                     MemoryLayout.PathElement.groupElement("bKeyDown"));
+
+    public static final VarHandle IR_REPEAT_COUNT =
+            INPUT_RECORD_LAYOUT.varHandle(
+                    MemoryLayout.PathElement.groupElement("Event"),
+                    MemoryLayout.PathElement.groupElement("wRepeatCount"));
 
     public static final VarHandle IR_CHAR =
             INPUT_RECORD_LAYOUT.varHandle(

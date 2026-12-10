@@ -13,7 +13,7 @@ public class PrintAnsi {
         try (Terminal terminal = Terminal.create()) {
             terminal.enableRawMode();
             System.out.println("Press keys (Ctrl+C to exit):");
-            AnsiReader reader = new AnsiReader(() -> terminal.read(-1));
+            AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(-1));
             String token;
             while ((token = reader.read()) != null) {
                 if (token.isEmpty()) {

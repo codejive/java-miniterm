@@ -5,20 +5,43 @@ import java.io.IOException;
 /**
  * Stateful ANSI token reader backed by an {@link IntReader}.
  *
- * <p>Create an instance with a character source and call {@link #read(Appendable)} repeatedly to
- * accumulate tokens into any {@link Appendable}.
+ * <p>Create an instance with {@link #forUtf8(IntReader)} for a UTF-8 byte source such as a
+ * terminal, or with the constructor for a source that needs no decoding. Then call {@link #read()}
+ * or {@link #read(Appendable)} repeatedly to get tokens.
  */
 public final class AnsiReader {
 
     private final IntReader source;
 
     /**
-     * Creates a new {@code AnsiReader} that reads from {@code source}.
+     * Creates a new {@code AnsiReader} that reads from {@code source} without decoding.
+     *
+     * <p>Each value is used as one character, so pass code points, or raw bytes if tokens with
+     * non-ASCII text are not needed (for example to read legacy X10 mouse reports). For a terminal
+     * or other UTF-8 byte source use {@link #forUtf8(IntReader)} instead.
      *
      * @param source raw character reader; negative values signal EOF or timeout
      */
     public AnsiReader(IntReader source) {
         this.source = source;
+    }
+
+    /**
+     * Creates a new {@code AnsiReader} that decodes UTF-8 bytes from {@code source}, so tokens hold
+     * whole characters. This is the usual way to read a terminal:
+     *
+     * <pre>{@code
+     * AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(1000));
+     * }</pre>
+     *
+     * <p>Decoding works as described for {@link CodepointReader}. Keep one reader per input stream,
+     * so a character cut off by a timeout is completed by the next read.
+     *
+     * @param source byte reader returning 0–255; negative values signal EOF or timeout
+     * @return a reader that decodes {@code source} as UTF-8
+     */
+    public static AnsiReader forUtf8(IntReader source) {
+        return new AnsiReader(new CodepointReader(source));
     }
 
     /**

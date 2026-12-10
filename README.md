@@ -42,7 +42,7 @@ var size = terminal.size();
 System.out.println("The size of the terminal is " + size);
 ```
 
-### Read key presses
+### Read input bytes
 
 ```java
 terminal.enableRawMode();
@@ -51,7 +51,7 @@ while (true) {
     if (key == -1 || key == 3) { // Ctrl+C
         break; // End of stream
     } else if (key >= 0) {
-        System.out.println("Key pressed: " + key);
+        System.out.println("Byte read: " + key);
     }
 }
 ```
@@ -60,7 +60,7 @@ while (true) {
 
 ```java
 terminal.enableRawMode();
-AnsiReader reader = new AnsiReader(() -> terminal.read(-1));
+AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(-1));
 String seq;
 while ((seq = reader.read()) != null) {
     if (seq.startsWith("\u001b")) {
@@ -81,7 +81,7 @@ while ((seq = reader.read()) != null) {
 terminal.enableRawMode();
 MouseTracking.enable(terminal, MouseTracking.Protocol.NORMAL);
 MouseTracking.enableEncoding(terminal, MouseTracking.Encoding.SGR);
-AnsiReader reader = new AnsiReader(() -> terminal.read(-1));
+AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(-1));
 String seq;
 while ((seq = reader.read()) != null) {
     if (MouseTracking.isMouseEvent(seq)) {

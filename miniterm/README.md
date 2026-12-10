@@ -30,7 +30,7 @@ var size = terminal.size();
 System.out.println("The size of the terminal is " + size);
 ```
 
-### Read key presses
+### Read input bytes
 
 ```java
 terminal.enableRawMode();
@@ -39,7 +39,7 @@ while (true) {
     if (key == -1 || key == 3) { // Ctrl+C
         break; // End of stream
     } else if (key >= 0) {
-        System.out.println("Key pressed: " + key);
+        System.out.println("Byte read: " + key);
     }
 }
 ```

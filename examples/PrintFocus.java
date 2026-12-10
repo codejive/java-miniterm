@@ -17,7 +17,7 @@ public class PrintFocus {
             TermCaps.enableFocusTracking(terminal);
             try {
                 System.out.println("Focus the terminal window (Ctrl+C to exit):");
-                AnsiReader reader = new AnsiReader(() -> terminal.read(-1));
+                AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(-1));
                 String token;
                 while ((token = reader.read()) != null) {
                     if (token.isEmpty()) continue;

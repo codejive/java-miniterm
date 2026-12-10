@@ -7,8 +7,12 @@ import java.io.IOException;
 /**
  * Compact finite-state-machine ANSI escape sequence parser.
  *
- * <p>Call {@link #parse(IntReader)} with any {@link IntReader} that returns raw character codes
- * (e.g. {@code () -> terminal.read(100)}). Values &lt; 0 are treated as EOF/timeout.
+ * <p>Call {@link #parse(IntReader)} with any {@link IntReader} that returns bytes or Unicode code
+ * points (e.g. {@code () -> terminal.read(100)}, or a {@link CodepointReader} wrapping it). Values
+ * &lt; 0 are treated as EOF/timeout. Each value is appended to the token as one character; code
+ * points above U+FFFF are appended as a surrogate pair. Raw bytes above 0x7F are appended as the
+ * character with that value, so pass bytes only if tokens with non-ASCII text are not needed, or
+ * decode them with a {@link CodepointReader} first.
  *
  * <p>ANSI sequences recognised:
  *
@@ -89,7 +93,13 @@ public final class AnsiParser {
             if (ch < 0) {
                 return ch;
             }
-            appendable.append((char) ch);
+            if (ch > 0xFFFF) {
+                // Supplementary code point (e.g. from CodepointReader): append as a surrogate pair
+                appendable.append(Character.highSurrogate(ch));
+                appendable.append(Character.lowSurrogate(ch));
+            } else {
+                appendable.append((char) ch);
+            }
             len++;
 
             switch (state) {

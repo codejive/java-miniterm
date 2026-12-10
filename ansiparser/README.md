@@ -10,7 +10,7 @@ Two entry points are available depending on whether you prefer a stateless or st
 
 ### Stateless — `AnsiParser`
 
-`AnsiParser.parse(IntSupplier)` reads the next token from any `IntSupplier` that returns raw character codes. Negative values are treated as EOF/timeout.
+`AnsiParser.parse(IntSupplier)` reads the next token from any `IntSupplier` that returns bytes or Unicode code points. Negative values are treated as EOF/timeout.
 
 ```java
 import org.codejive.miniterm.ansiparser.AnsiParser;
@@ -54,6 +54,26 @@ while ((result = reader.read(sb)) >= 0 || sb.length() > 0) {
 }
 ```
 
+### Decoding UTF-8 — `AnsiReader.forUtf8()`
+
+Terminals deliver input as bytes, so a non-ASCII character such as `é` or `😀` arrives as several values.
+Create the reader with `AnsiReader.forUtf8(...)` to decode the bytes as UTF-8, so each token holds whole
+characters. This is the usual way to read a terminal. Use the constructor only for a source that needs no
+decoding.
+
+```java
+AnsiReader reader = AnsiReader.forUtf8(() -> inputStream.read());
+```
+
+Timeouts and EOF pass through unchanged, and a timeout in the middle of a character resumes on the next
+read, so keep one reader per input stream. Malformed input becomes U+FFFD. Terminal query responses are
+ASCII and are unaffected. Legacy X10 mouse reports are not UTF-8, so read those with the constructor, or
+better, use the SGR mouse encoding.
+
+The decoding is done by `CodepointReader`, an `IntReader` that turns bytes into Unicode code points. Use it
+directly when you want characters without tokenizing, or with the stateless `AnsiParser`
+(`AnsiParser.parse(new CodepointReader(source))`); keep that instance across calls for the same reason.
+
 ### Pairing with `miniterm`
 
 `ansiparser` is designed to work naturally alongside `miniterm` or `miniterm-ffm`:
@@ -64,7 +84,7 @@ import org.codejive.miniterm.ansiparser.AnsiReader;
 
 try (Terminal terminal = Terminal.create()) {
     terminal.enableRawMode();
-    AnsiReader reader = new AnsiReader(() -> terminal.read(1000));
+    AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(1000));
     String token;
     while ((token = reader.read()) != null) {
         if (token.isEmpty()) {

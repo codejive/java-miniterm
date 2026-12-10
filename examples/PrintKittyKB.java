@@ -38,7 +38,7 @@ public class PrintKittyKB {
             TermCaps.queryKittyKeyboard(terminal);
 
             // Try to read the response
-            AnsiReader reader = new AnsiReader(() -> terminal.read(500));
+            AnsiReader reader = AnsiReader.forUtf8(() -> terminal.read(500));
             String response = reader.read();
             if (response != null && TermCaps.isKittyKeyboardResponse(response)) {
                 System.out.println("Terminal responded: " + escape(response));

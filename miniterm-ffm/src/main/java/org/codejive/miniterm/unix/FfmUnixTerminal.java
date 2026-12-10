@@ -265,20 +265,20 @@ public final class FfmUnixTerminal implements Terminal {
     }
 
     /**
-     * Reads a single character from the terminal with timeout.
+     * Reads a single byte of input from the terminal with timeout.
      *
      * <p>This method also checks for and dispatches pending resize events, ensuring resize handlers
      * are called from the main event loop context rather than from signal handler context.
      *
      * @param timeoutMs timeout in milliseconds (-1 for infinite, 0 for non-blocking)
-     * @return the character read, -1 for EOF, or -2 for timeout
+     * @return the byte read (0–255), -1 for EOF, or -2 for timeout
      * @throws IOException if reading fails
      */
     public int read(int timeoutMs) throws IOException {
         // Check for pending resize events (set by signal handler)
         checkResizePending();
 
-        // Return peeked character if available
+        // Return peeked byte if available
         if (peekedChar != -2) {
             var c = peekedChar;
             peekedChar = -2;
@@ -289,10 +289,10 @@ public final class FfmUnixTerminal implements Terminal {
     }
 
     /**
-     * Peeks at the next character without consuming it.
+     * Peeks at the next byte of input without consuming it.
      *
      * @param timeoutMs timeout in milliseconds
-     * @return the character peeked, -1 for EOF, or -2 for timeout
+     * @return the byte peeked (0–255), -1 for EOF, or -2 for timeout
      * @throws IOException if reading fails
      */
     public int peek(int timeoutMs) throws IOException {
