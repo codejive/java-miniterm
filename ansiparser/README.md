@@ -10,7 +10,7 @@ Two entry points are available depending on whether you prefer a stateless or st
 
 ### Stateless — `AnsiParser`
 
-`AnsiParser.parse(IntSupplier)` reads the next token from any `IntSupplier` that returns bytes or Unicode code points. Negative values are treated as EOF/timeout.
+`AnsiParser.parse(IntSupplier)` reads the next token from any `IntSupplier` that returns bytes or Unicode code points. Negative values follow the rule of `IntReader`: `-1` (`IntReader.EOF`) is end of input, `-2` (`IntReader.TIMEOUT`) means nothing arrived in time, and any other negative value is a signal from the source (such as `miniterm`'s `Terminal.RESIZED`). The parser passes signals up unchanged; code that doesn't understand one skips it.
 
 ```java
 import org.codejive.miniterm.ansiparser.AnsiParser;

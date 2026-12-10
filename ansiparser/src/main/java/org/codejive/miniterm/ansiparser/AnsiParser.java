@@ -9,10 +9,10 @@ import java.io.IOException;
  *
  * <p>Call {@link #parse(IntReader)} with any {@link IntReader} that returns bytes or Unicode code
  * points (e.g. {@code () -> terminal.read(100)}, or a {@link CodepointReader} wrapping it). Values
- * &lt; 0 are treated as EOF/timeout. Each value is appended to the token as one character; code
- * points above U+FFFF are appended as a surrogate pair. Raw bytes above 0x7F are appended as the
- * character with that value, so pass bytes only if tokens with non-ASCII text are not needed, or
- * decode them with a {@link CodepointReader} first.
+ * &lt; 0 end the token (see {@link IntReader} for their meaning). Each value is appended to the
+ * token as one character; code points above U+FFFF are appended as a surrogate pair. Raw bytes
+ * above 0x7F are appended as the character with that value, so pass bytes only if tokens with
+ * non-ASCII text are not needed, or decode them with a {@link CodepointReader} first.
  *
  * <p>ANSI sequences recognised:
  *
@@ -54,9 +54,9 @@ public final class AnsiParser {
      * single-character {@code String}. Otherwise, the FSM consumes values until the end of the
      * escape sequence is determined and returns the full sequence.
      *
-     * @param source raw character reader; negative values signal EOF or timeout
-     * @return the token as a {@code String}, an empty string to indicate a timeout or {@code null}
-     *     for EOF before any character was read
+     * @param source raw character reader; negative values follow the rule in {@link IntReader}
+     * @return the token as a {@code String}, {@code null} for EOF before any character was read, or
+     *     an empty string for a timeout or another signal from the source
      * @throws IOException if {@code source} throws an {@code IOException}
      */
     public static String parse(IntReader source) throws IOException {
@@ -77,10 +77,10 @@ public final class AnsiParser {
      * escape sequence is determined and returns the full sequence.
      *
      * @param appendable where the token is accumulated
-     * @param source raw character reader; negative values signal EOF or timeout
+     * @param source raw character reader; negative values follow the rule in {@link IntReader}
      * @param maxLength maximum number of characters to accumulate before truncating
-     * @return {@code 0} on success, or the negative value returned by the supplier if it signalled
-     *     EOF/timeout
+     * @return {@code 0} on success, or the negative value returned by the supplier ({@link
+     *     IntReader#EOF}, {@link IntReader#TIMEOUT} or another signal)
      * @throws IOException if {@code appendable} or {@code source} throws an {@code IOException}
      */
     public static int parse(Appendable appendable, IntReader source, int maxLength)

@@ -330,6 +330,45 @@ class TermColorsTest {
     }
 
     @Test
+    void queryForeground_skipsSignalBeforeResponse() throws IOException {
+        // -3 is a signal such as Terminal.RESIZED: not a reply, but not a timeout either
+        String response = "\033]10;rgb:FFFF/0000/0000\007";
+        Color result =
+                TermColors.queryForeground(new StringBuilder(), signalThen(stringReader(response)));
+        assertThat(result).isEqualTo(Color.rgb(0xFFFF, 0x0000, 0x0000));
+    }
+
+    @Test
+    void queryPalette_skipsSignalBetweenResponses() throws IOException {
+        IntReader first = stringReader("\033]4;5;rgb:ABCD/EF01/2345\007");
+        IntReader second = stringReader("\033]4;10;rgb:1111/2222/3333\007");
+        boolean[] firstDone = {false};
+        boolean[] signalled = {false};
+        IntReader in =
+                () -> {
+                    if (!firstDone[0]) {
+                        int c = first.read();
+                        if (c >= 0) return c;
+                        firstDone[0] = true;
+                    }
+                    if (!signalled[0]) {
+                        signalled[0] = true;
+                        return -3;
+                    }
+                    return second.read();
+                };
+        Color[] result = TermColors.queryPalette(new StringBuilder(), in, new int[] {5, 10});
+        assertThat(result[5]).isEqualTo(Color.rgb(0xABCD, 0xEF01, 0x2345));
+        assertThat(result[10]).isEqualTo(Color.rgb(0x1111, 0x2222, 0x3333));
+    }
+
+    @Test
+    void queryForeground_onlySignals_returnsNull() throws IOException {
+        Color result = TermColors.queryForeground(new StringBuilder(), () -> -3);
+        assertThat(result).isNull();
+    }
+
+    @Test
     void queryForeground_timeout_returnsNull() throws IOException {
         // Empty reader immediately times out
         Color result = TermColors.queryForeground(new StringBuilder(), timeoutReader());
@@ -402,6 +441,18 @@ class TermColorsTest {
         return () -> {
             if (pos[0] >= s.length()) return -2;
             return s.charAt(pos[0]++);
+        };
+    }
+
+    /** Returns an IntReader that returns the signal -3 once, then reads from {@code next}. */
+    private static IntReader signalThen(IntReader next) {
+        boolean[] signalled = {false};
+        return () -> {
+            if (!signalled[0]) {
+                signalled[0] = true;
+                return -3;
+            }
+            return next.read();
         };
     }
 
