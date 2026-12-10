@@ -17,10 +17,21 @@ import java.util.function.Consumer;
 public interface Terminal extends Appendable, AutoCloseable {
 
     /**
-     * Enables raw mode on the terminal.
+     * Enables raw input on the terminal.
      *
-     * <p>Raw mode disables line buffering, echo, and special character processing, allowing direct
-     * character-by-character input.
+     * <p>Keys are delivered as they arrive, without echo or line buffering. Ctrl+C (3), Ctrl+Z
+     * (26), Ctrl+S (19), Ctrl+Q (17), Ctrl+V (22), Ctrl+\ (28), and Ctrl+O (15) arrive as input
+     * bytes. Enter arrives as carriage return ({@code \r}, 13). Ctrl+C no longer stops the process.
+     * The application must handle byte 3 itself.
+     *
+     * <p>Output processing stays as configured, so writing {@code \n} still returns to column 0
+     * with normal terminal settings. These device settings also apply to {@code System.in} and
+     * {@code System.out} when connected to the same terminal. {@link #disableRawMode()} and {@link
+     * #close()} restore the previous settings.
+     *
+     * <p>On Windows, Ctrl+Break always raises a console control event. Terminal host key bindings,
+     * such as Ctrl+V paste or Ctrl+C copy in Windows Terminal, act before the key reaches the
+     * console.
      *
      * @throws IOException if raw mode cannot be enabled
      */
