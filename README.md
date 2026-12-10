@@ -6,6 +6,8 @@ Two variants are available:
 - **[`miniterm`](miniterm/README.md)** — legacy implementation, works with Java 8+
 - **[`miniterm-ffm`](miniterm-ffm/README.md)** — modern implementation using the Foreign Function & Memory API, requires Java 22+
 
+Both variants have the same API and the same Java module name, `org.codejive.miniterm`, so you can swap one for the other on the classpath or the module path without changing any code or `module-info.java`.
+
 **Philosophy** : these modules, and the project in general, have been expressly created to be as minimal as possible, it only offers the most essential functionality that is missing from Java to be able to use the features of a modern Terminal. Several other projects exist that do this as well, but they normally come with a whole bunch of other things that you might not need. `miniterm` on the other hand *only* does the work that you can't do with standard Java APIs. Everything else can be built on top.
 
 And then we have utility modules (the "built on top"):

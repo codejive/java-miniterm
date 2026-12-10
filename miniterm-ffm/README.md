@@ -41,7 +41,9 @@ while (true) {
 
 ## Adding the dependency
 
-> **Note:** When using `miniterm-ffm` you may need to pass `--enable-native-access=org.codejive.miniterm.ffm` (or `ALL-UNNAMED` for classpath usage) to the JVM.
+> **Note:** When using `miniterm-ffm` you may need to pass `--enable-native-access=org.codejive.miniterm` (or `ALL-UNNAMED` for classpath usage) to the JVM.
+
+`miniterm-ffm` uses the same Java module name as `miniterm` (`org.codejive.miniterm`), so switching between the two artifacts needs no `module-info.java` change.
 
 ### JBang
 

@@ -2,6 +2,8 @@
 
 `miniterm` is the legacy Java 8+ implementation of the [miniterm](../README.md) library — a minimal (~25KB) low-level terminal access library for Java.
 
+Its Java module name is `org.codejive.miniterm`, the same as [`miniterm-ffm`](../miniterm-ffm/README.md), so you can swap one artifact for the other on the module path without changing `module-info.java`.
+
 ## Usage
 
 ```java

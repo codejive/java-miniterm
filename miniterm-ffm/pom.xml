@@ -17,7 +17,7 @@
 
     <properties>
         <maven.compiler.release>22</maven.compiler.release>
-        <javaModuleName>org.codejive.miniterm.ffm</javaModuleName>
+        <javaModuleName>org.codejive.miniterm</javaModuleName>
     </properties>
 
     <dependencies>
