@@ -103,7 +103,7 @@ try (Terminal terminal = Terminal.create()) {
 ### JBang
 
 ```java
-//DEPS org.codejive.miniterm:ansiparser:0.2.1
+//DEPS org.codejive.miniterm:ansiparser:0.2.2
 ```
 
 ### Maven
@@ -112,14 +112,14 @@ try (Terminal terminal = Terminal.create()) {
 <dependency>
     <groupId>org.codejive.miniterm</groupId>
     <artifactId>ansiparser</artifactId>
-    <version>0.2.1</version>
+    <version>0.2.2</version>
 </dependency>
 ```
 
 ### Gradle
 
 ```kotlin
-implementation("org.codejive.miniterm:ansiparser:0.2.1")
+implementation("org.codejive.miniterm:ansiparser:0.2.2")
 ```
 
 ## Building

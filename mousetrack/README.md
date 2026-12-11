@@ -140,7 +140,7 @@ MouseTracking.enableEncoding(terminal, MouseTracking.Encoding.SGR);
 ### JBang
 
 ```java
-//DEPS org.codejive.miniterm:mousetrack:0.2.1
+//DEPS org.codejive.miniterm:mousetrack:0.2.2
 ```
 
 ### Maven
@@ -149,14 +149,14 @@ MouseTracking.enableEncoding(terminal, MouseTracking.Encoding.SGR);
 <dependency>
     <groupId>org.codejive.miniterm</groupId>
     <artifactId>mousetrack</artifactId>
-    <version>0.2.1</version>
+    <version>0.2.2</version>
 </dependency>
 ```
 
 ### Gradle
 
 ```kotlin
-implementation("org.codejive.miniterm:mousetrack:0.2.1")
+implementation("org.codejive.miniterm:mousetrack:0.2.2")
 ```
 
 ## Building

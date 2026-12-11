@@ -49,7 +49,7 @@ while (true) {
 ### JBang
 
 ```java
-//DEPS org.codejive.miniterm:miniterm:0.2.1
+//DEPS org.codejive.miniterm:miniterm:0.2.2
 ```
 
 ### Maven
@@ -58,14 +58,14 @@ while (true) {
 <dependency>
     <groupId>org.codejive.miniterm</groupId>
     <artifactId>miniterm</artifactId>
-    <version>0.2.1</version>
+    <version>0.2.2</version>
 </dependency>
 ```
 
 ### Gradle
 
 ```kotlin
-implementation("org.codejive.miniterm:miniterm:0.2.1")
+implementation("org.codejive.miniterm:miniterm:0.2.2")
 ```
 
 ## Building
