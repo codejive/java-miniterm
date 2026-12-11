@@ -3,13 +3,18 @@
  * Wraps Windows console API (Kernel32) functions.
  *
  * Build on Windows with MSVC:
- *   cl /LD /O2 /I%JAVA_HOME%\include /I%JAVA_HOME%\include\win32
+ *   cl /LD /O2 /GS- /I%JAVA_HOME%\include /I%JAVA_HOME%\include\win32
  *      /Fe:miniterm-console.dll WinConsoleNative.c kernel32.lib
+ *      /link /DEBUG:NONE /NODEFAULTLIB /NOENTRY
  *
  * Cross-compile from Linux with MinGW-w64:
- *   x86_64-w64-mingw32-gcc -shared -O2
+ *   x86_64-w64-mingw32-gcc -shared -O2 -s -nostdlib -Wl,--entry=0
  *      -I$JAVA_HOME/include -Isrc/main/native/win32
  *      -o miniterm-console.dll WinConsoleNative.c -lkernel32
+ *
+ * The DLL is linked without the C runtime to keep it small, so this file
+ * must only call Kernel32 and JNI functions (no libc, no large stack arrays
+ * that would need __chkstk).
  */
 
 #ifdef _WIN32

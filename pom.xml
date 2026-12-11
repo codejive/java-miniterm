@@ -95,6 +95,11 @@
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-compiler-plugin</artifactId>
                     <version>3.16.0</version>
+                    <configuration>
+                        <!-- Keep file names and line numbers for stack traces, but drop
+                             local variable tables to keep the jars small -->
+                        <debuglevel>lines,source</debuglevel>
+                    </configuration>
                 </plugin>
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>

@@ -155,6 +155,8 @@
                                               failifexecutionfails="false">
                                             <arg value="/LD"/>
                                             <arg value="/O2"/>
+                                            <!-- No CRT: the security cookie check needs it -->
+                                            <arg value="/GS-"/>
                                             <arg value="/I${env.JAVA_HOME}\include"/>
                                             <arg value="/I${env.JAVA_HOME}\include\win32"/>
                                             <arg value="/Fe:${project.build.outputDirectory}\native\windows-x86_64\miniterm-console.dll"/>
@@ -162,6 +164,9 @@
                                             <arg value="kernel32.lib"/>
                                             <arg value="/link"/>
                                             <arg value="/DEBUG:NONE"/>
+                                            <!-- Link without the C runtime and its DllMain; only Kernel32 is needed -->
+                                            <arg value="/NODEFAULTLIB"/>
+                                            <arg value="/NOENTRY"/>
                                         </exec>
                                         <!-- Fall back to gcc (MinGW / MSYS2) if cl is not available -->
                                         <condition property="cl.failed">
@@ -175,6 +180,9 @@
                                             <arg value="-shared"/>
                                             <arg value="-O2"/>
                                             <arg value="-s"/>
+                                            <!-- Link without the C runtime and its DllMain; only Kernel32 is needed -->
+                                            <arg value="-nostdlib"/>
+                                            <arg value="-Wl,--entry=0"/>
                                             <arg value="-I${env.JAVA_HOME}\include"/>
                                             <arg value="-I${env.JAVA_HOME}\include\win32"/>
                                             <arg value="-o"/>
@@ -218,6 +226,9 @@
                                             <arg value="-shared"/>
                                             <arg value="-O2"/>
                                             <arg value="-s"/>
+                                            <!-- Link without the C runtime and its DllMain; only Kernel32 is needed -->
+                                            <arg value="-nostdlib"/>
+                                            <arg value="-Wl,--entry=0"/>
                                             <arg value="-I${env.JAVA_HOME}/include"/>
                                             <arg value="-I${project.basedir}/src/main/native/win32"/>
                                             <arg value="-o"/>
