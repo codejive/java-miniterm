@@ -154,8 +154,11 @@ public class FunShootingGallery {
                         if (token.isEmpty()) {
                             // Timeout or resize: size() is cheap, so just check it
                             var s = terminal.size();
-                            cols = s.width;
-                            rows = s.height;
+                            if (s.width != cols || s.height != rows) {
+                                cols = s.width;
+                                rows = s.height;
+                                redrawAll();
+                            }
                         } else {
                             if (!token.startsWith(ESC) && token.charAt(0) == 3) break; // Ctrl+C
                             if (MouseTracking.isMouseEvent(token)) {
@@ -169,19 +172,23 @@ public class FunShootingGallery {
 
                         if (!gameOver) {
                             // ── Expire old targets ────────────────────────────────────
+                            // A target that escapes counts as a miss, so the game
+                            // ends even if the player never clicks.
+                            int escaped = 0;
                             Iterator<ActiveTarget> it = targets.iterator();
                             while (it.hasNext()) {
                                 ActiveTarget t = it.next();
                                 if (now >= t.expiresAt) {
                                     eraseTarget(t);
                                     it.remove();
-                                    score = Math.max(0, score - 5); // penalty for letting a target escape
-                                    drawScore();
+                                    escaped++;
                                 }
                             }
+                            // Count misses after iterating: game over replaces the target list
+                            for (int i = 0; i < escaped; i++) registerMiss();
 
                             // ── Spawn a new target every spawnInterval() ──────────────
-                            if (now - lastSpawn >= spawnInterval()) {
+                            if (!gameOver && now - lastSpawn >= spawnInterval()) {
                                 lastSpawn = now;
                                 if (targets.size() < MAX_TARGETS) {
                                     spawnTarget();
@@ -218,13 +225,16 @@ public class FunShootingGallery {
             }
         }
         // No target was hit — count as miss
-        if (!gameOver) {
-            misses++;
-            drawScore();
-            if (misses >= MAX_MISSES) {
-                gameOver = true;
-                drawGameOver();
-            }
+        registerMiss();
+    }
+
+    private static void registerMiss() {
+        if (gameOver) return;
+        misses++;
+        drawScore();
+        if (misses >= MAX_MISSES) {
+            gameOver = true;
+            drawGameOver();
         }
     }
 
@@ -276,6 +286,18 @@ public class FunShootingGallery {
     }
 
     // ── Rendering ─────────────────────────────────────────────────────────────
+    /** Repaints the whole screen, e.g. after the console was resized. */
+    private static void redrawAll() throws IOException {
+        terminal.write(CSI + "2J");
+        drawScore();
+        if (gameOver) {
+            // Lays out the game over text and buttons again for the new size
+            drawGameOver();
+        } else {
+            for (ActiveTarget t : targets) drawTarget(t);
+        }
+    }
+
     private static void drawTarget(ActiveTarget t) throws IOException {
         for (int i = 0; i < t.height; i++) {
             terminal.write(moveTo(t.x, t.y + i) + t.visual[i]);
@@ -321,17 +343,34 @@ public class FunShootingGallery {
             "  ██║   ██║╚██╗ ██╔╝██╔══╝  ██╔══██╗   ",
             "  ╚██████╔╝ ╚████╔╝ ███████╗██║  ██║   ",
             "   ╚═════╝   ╚═══╝  ╚══════╝╚═╝  ╚═╝   ",
-            "                                       ",
-            "        Score: " + score + "   Misses: " + misses
+            "                                       "
         };
-        int startRow = Math.max(1, (rows - lines.length) / 2);
-        int maxLen   = 0;
+        String scoreLine = "        Score: " + score + "   Misses: " + misses;
+        int totalLines = lines.length + 1; // banner + score line
+
+        int btnWidth  = 14; // both buttons have the same width
+        int btnHeight = 3;  // both buttons have the same height
+        int gap       = Math.max(0, Math.min(4, cols - btnWidth * 2));
+
+        int startRow = Math.max(1, (rows - totalLines) / 2);
+        // Keep the buttons entirely on screen; if there is not enough room they
+        // move up and take precedence over the score line and the banner.
+        int btnRow   = Math.max(1, Math.min(startRow + totalLines + 2, rows - btnHeight + 1));
+        // The score line comes next: it stays above the buttons (with a blank line
+        // in between when possible) and the banner gives way to it.
+        int scoreRow = Math.min(startRow + lines.length, btnRow - 2);
+        if (scoreRow < 1) scoreRow = btnRow - 1;
+        int bannerEnd = scoreRow >= 1 ? scoreRow : btnRow; // banner rows must stay above this
+        int maxLen   = scoreLine.length();
         for (String l : lines) maxLen = Math.max(maxLen, l.length());
         int startCol = Math.max(1, (cols - maxLen) / 2);
         try {
             terminal.write(CSI + "1;31m");
-            for (int i = 0; i < lines.length; i++) {
+            for (int i = 0; i < lines.length && startRow + i < bannerEnd; i++) {
                 terminal.write(moveTo(startCol, startRow + i) + lines[i]);
+            }
+            if (scoreRow >= 1) {
+                terminal.write(moveTo(startCol, scoreRow) + scoreLine);
             }
             terminal.write(RESET);
 
@@ -339,11 +378,7 @@ public class FunShootingGallery {
             targets.clear();
 
             // Now show button choices
-            int btnRow    = startRow + lines.length + 2;
-            int btnWidth  = 14; // both buttons have the same width
-            int btnHeight = 3;  // both buttons have the same height
-            int gap       = 4;
-            int playCol   = Math.max(1, (cols - btnWidth * 2 - gap) / 2);
+            int playCol   = Math.max(1, (cols - btnWidth * 2 - gap) / 2 + 1);
             int exitCol   = playCol + btnWidth + gap;
 
             ActiveTarget playBtn = new ActiveTarget(playCol, btnRow, btnWidth, btnHeight,
